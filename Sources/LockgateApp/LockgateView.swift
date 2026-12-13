@@ -38,11 +38,12 @@ struct LockgateView: View {
     @State private var reportFeedback: String?
     private let accent = Color(red: 0.13, green: 0.37, blue: 0.78)
 
-    private var mascot: NSImage {
+    /// 只读取并解码一次。写成计算属性的话，每次界面刷新都会重新读文件、解码 PNG。
+    private static let mascot: NSImage = {
         if let url = Bundle.main.url(forResource: "LockgateMascot", withExtension: "png"),
            let image = NSImage(contentsOf: url) { return image }
         return NSApplication.shared.applicationIconImage
-    }
+    }()
 
     init(model: LockgateModel) {
         self.model = model
@@ -158,7 +159,7 @@ struct LockgateView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 28) {
             HStack(spacing: 11) {
-                Image(nsImage: mascot).resizable().interpolation(.high)
+                Image(nsImage: Self.mascot).resizable().interpolation(.high)
                     .frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("AGENT").font(.system(size: 10, weight: .bold)).tracking(2)
@@ -197,7 +198,7 @@ struct LockgateView: View {
                     if model.state.lockedReason != nil {
                         Image(systemName: "lock.shield.fill").font(.system(size: 38)).foregroundStyle(statusColor)
                     } else {
-                        Image(nsImage: mascot).resizable().interpolation(.high)
+                        Image(nsImage: Self.mascot).resizable().interpolation(.high)
                             .frame(width: 58, height: 58)
                     }
                     VStack(alignment: .leading, spacing: 9) {

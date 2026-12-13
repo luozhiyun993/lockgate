@@ -46,6 +46,23 @@ final class LockgateModel: ObservableObject {
     private var processChecked = Date.distantPast
     private var wakeObserver: NSObjectProtocol?
     private var lastConfirmedTransport: NetworkTransport?
+    /// 心跳每秒更新一次，只用于写盘和启动门禁判断，不放进 `@Published state`：
+    /// 否则每次心跳都会让整个界面重新计算一遍。
+    private var heartbeat = Date.distantPast
+    private var filterReadyUntil: Date?
+    private var publishedStatus: StatusSnapshot?
+
+    /// 界面上不对应任何 `@Published` 赋值、却会自己变化的显示内容：
+    /// 随时间过期的检查结果，以及没有视图直接观察的网络过滤状态。
+    private struct StatusSnapshot: Equatable {
+        let network: LocalHealth
+        let process: ProcessHealth
+        let decision: Decision
+        let filterReady: Bool
+        let filterStatus: String
+        /// 「使用当前出口」按钮只在出口结果足够新时可用。
+        let exitIsRecent: Bool
+    }
 
     init() {
         let savedDomains = UserDefaults.standard.stringArray(forKey: Self.probeDomainsKey)
@@ -71,6 +88,7 @@ final class LockgateModel: ObservableObject {
                 guard let self else { return }
                 if !self.recovering { await self.networkFilter.poll(policy: self.filterPolicy) }
                 self.persist()
+                self.publishStatusIfChanged()
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -211,15 +229,42 @@ final class LockgateModel: ObservableObject {
         !state.settings.filterPreferences.enabled || networkFilter.permitsLaunch(policy: filterPolicy)
     }
 
+    /// 当前状态加上最近一次心跳：写入磁盘的内容，也是启动门禁判断心跳是否新鲜的依据。
+    private var persistedState: ProtectionState {
+        var snapshot = state
+        snapshot.heartbeat = heartbeat
+        snapshot.filterReadyUntil = filterReadyUntil
+        return snapshot
+    }
+
     func persist() {
-        state.heartbeat = Date()
-        state.filterReadyUntil = filterReady && state.settings.filterPreferences.enabled
+        heartbeat = Date()
+        filterReadyUntil = filterReady && state.settings.filterPreferences.enabled
             ? Date().addingTimeInterval(4) : nil
-        do { try store.save(state) }
+        do { try store.save(persistedState) }
         catch {
-            savingError = "无法保存保护状态：\(error.localizedDescription)"
-            state.lockedReason = "保护状态无法保存，启动门禁保持关闭。"
+            // 只在内容变化时赋值：持续失败时不必每秒通知界面刷新。
+            let message = "无法保存保护状态：\(error.localizedDescription)"
+            if savingError != message { savingError = message }
+            let reason = "保护状态无法保存，启动门禁保持关闭。"
+            if state.lockedReason != reason { state.lockedReason = reason }
         }
+    }
+
+    private var statusSnapshot: StatusSnapshot {
+        StatusSnapshot(network: networkStatus, process: processStatus, decision: decision,
+                       filterReady: filterReady, filterStatus: networkFilter.status,
+                       exitIsRecent: Date().timeIntervalSince(currentObservation?.timestamp ?? .distantPast) <= 25)
+    }
+
+    /// 每秒比较一次这些显示内容，只有真的变了才通知界面；没有变化时界面保持静止。
+    /// `shown` 是调用方在更新检查时间之前取的快照：界面可能已被别的刷新带着画成了那个样子
+    /// （例如「已过期」），即使它从未经这里发布过，也要保证能刷新回来。
+    private func publishStatusIfChanged(shown: StatusSnapshot? = nil) {
+        let current = statusSnapshot
+        guard current != publishedStatus || (shown != nil && current != shown) else { return }
+        publishedStatus = current
+        objectWillChange.send()
     }
 
     func refreshLocal() async {
@@ -230,6 +275,7 @@ final class LockgateModel: ObservableObject {
         let capturedRevision = revision
         let result = await Task.detached { (LocalInspector.inspectConnection(), ProcessInspector.inspect(settings: settings)) }.value
         guard revision == capturedRevision else { return }
+        let shown = statusSnapshot
         let connection = result.0
         if connection.transport != transport {
             revision += 1
@@ -251,20 +297,26 @@ final class LockgateModel: ObservableObject {
                 Task { await probeDomainExits() }
             }
         }
-        if connection.health != local { record("网络检查：\(connection.health.summary)") }
-        local = connection.health
+        if connection.health != local {
+            record("网络检查：\(connection.health.summary)")
+            local = connection.health
+        }
         localChecked = Date()
         localRevision += 1
         updateProcessHealth(result.1)
         applyDecision()
         persist()
+        // 结果与上次相同时不会有 @Published 赋值；如果此前显示的是「已过期」，这里让界面立即恢复。
+        publishStatusIfChanged(shown: shown)
         if state.enabled, state.lockedReason != nil { await enforceLock() }
     }
 
     private func updateProcessHealth(_ inspection: ProcessInspection) {
         let health = inspection.health
-        if health != processHealth { record("进程检查：\(health.summary)") }
-        processHealth = health
+        if health != processHealth {
+            record("进程检查：\(health.summary)")
+            processHealth = health
+        }
         processChecked = Date()
     }
 
@@ -293,7 +345,7 @@ final class LockgateModel: ObservableObject {
         case .unknown(let reason): record(reason)
         }
         applyDecision()
-        if case .known(let observation) = result { state.lastIP = observation.ip }
+        if case .known(let observation) = result, state.lastIP != observation.ip { state.lastIP = observation.ip }
         persist()
         if state.enabled, state.lockedReason != nil { await enforceLock() }
     }
@@ -378,7 +430,10 @@ final class LockgateModel: ObservableObject {
 
     private func applyDecision() {
         let wasLocked = state.lockedReason
-        state.observe(decision)
+        // observe 只可能改动锁定原因；没有变化时不写回 state，避免每次巡检都触发界面刷新。
+        var observed = state
+        observed.observe(decision)
+        if observed.lockedReason != state.lockedReason { state = observed }
         if state.enabled, state.lockedReason == nil, decision.mayLaunch { filterApproved = true }
         if state.lockedReason != nil { filterApproved = false }
         if wasLocked == nil, let reason = state.lockedReason {
@@ -636,7 +691,7 @@ final class LockgateModel: ObservableObject {
     func launchDesktop() {
         Task {
             let result = await freshCheck()
-            guard state.settings.protectDesktop, savingError == nil, state.permitsLaunch(result) else {
+            guard state.settings.protectDesktop, savingError == nil, persistedState.permitsLaunch(result) else {
                 notice = "启动门禁未通过：请启用保护、完成检查，并解除锁定。"; return
             }
             guard let app = InstallationDiscovery.discover(settings: state.settings).desktopApplications.first else {
@@ -652,7 +707,7 @@ final class LockgateModel: ObservableObject {
     func launchCLI() {
         Task {
             let result = await freshCheck()
-            guard state.settings.protectCLI, savingError == nil, state.permitsLaunch(result) else {
+            guard state.settings.protectCLI, savingError == nil, persistedState.permitsLaunch(result) else {
                 notice = "启动门禁未通过：请启用保护、完成检查，并解除锁定。"; return
             }
             guard ProcessInspector.claudeCommand(settings: state.settings) != nil, let executable = Bundle.main.executableURL else {

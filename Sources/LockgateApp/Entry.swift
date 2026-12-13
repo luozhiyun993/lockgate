@@ -23,7 +23,9 @@ enum LockgateEntry {
 
 struct LockgateApp: App {
     @NSApplicationDelegateAdaptor(LockgateAppDelegate.self) private var appDelegate
-    @StateObject private var model = LockgateModel()
+    // 不用 @StateObject：App 本身不需要跟着模型刷新，否则模型每次变化都会让整个场景
+    // （含主窗口的尺寸与布局）重新计算，窗口关着时也一样。需要状态的视图各自观察模型。
+    private let model = LockgateModel()
 
     var body: some Scene {
         Window("Lockgate", id: "main") {
@@ -40,10 +42,12 @@ struct LockgateApp: App {
                 Button("退出 Lockgate") { confirmQuit() }.keyboardShortcut("q")
             }
         }
-        MenuBarExtra(model.statusTitle, systemImage: model.state.lockedReason != nil ? "exclamationmark.triangle.fill" : "lock.fill") {
+        MenuBarExtra {
             MenuContents(model: model)
             Divider()
             Button("退出并停止保护") { confirmQuit() }
+        } label: {
+            MenuBarLabel(model: model)
         }
     }
 
@@ -57,6 +61,14 @@ struct LockgateApp: App {
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         NSApplication.shared.terminate(nil)
+    }
+}
+
+/// 菜单栏图标单独观察模型：状态变化时只更新这一个小视图。
+struct MenuBarLabel: View {
+    @ObservedObject var model: LockgateModel
+    var body: some View {
+        Label(model.statusTitle, systemImage: model.state.lockedReason != nil ? "exclamationmark.triangle.fill" : "lock.fill")
     }
 }
 
