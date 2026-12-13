@@ -119,6 +119,7 @@ final class LockgateModel: ObservableObject {
                 self.localChecked = .distantPast
                 self.processChecked = .distantPast
                 self.lastNetworkUpdate = .distantPast
+                ProcessInspector.invalidateInspectionCache()
                 self.record("系统唤醒：旧检测结果已失效，等待重新检查。")
             }
         }
@@ -518,7 +519,8 @@ final class LockgateModel: ObservableObject {
 
     var filterPolicy: FilterPolicySnapshot {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let cli = ProcessInspector.claudeCommand()?.resolvingSymlinksInPath().path
+        // 每秒读取一次：复用巡检的安装位置扫描结果，不在主线程上反复扫描文件系统。
+        let cli = ProcessInspector.recentClaudeCommand()?.resolvingSymlinksInPath().path
         return FilterPolicySnapshot(ownerUID: getuid(),
             blocked: !state.enabled || state.lockedReason != nil || !filterApproved,
             protectDesktop: state.settings.protectDesktop, protectCLI: state.settings.protectCLI,
@@ -535,6 +537,7 @@ final class LockgateModel: ObservableObject {
     }
 
     func recheck() {
+        ProcessInspector.invalidateInspectionCache()
         Task { await refreshLocal(); await refreshExit() }
     }
 
@@ -549,6 +552,8 @@ final class LockgateModel: ObservableObject {
     private func freshCheck() async -> Decision {
         // 后台巡检进行中时先等它结束，避免手动解锁或保存设置时恰好撞上而直接失败。
         guard await waitForInFlightChecks() else { return .wait("正在检查，请等待当前检测完成后重试。") }
+        // 用户主动发起的检查（解锁、受管启动、保存设置）：进程巡检不使用缓存的结论。
+        ProcessInspector.invalidateInspectionCache()
         let started = Date()
         let capturedRevision = revision
         let oldLocalRevision = localRevision
@@ -621,6 +626,8 @@ final class LockgateModel: ObservableObject {
         guard !stopping, state.enabled, state.lockedReason != nil else { return }
         stopping = true
         defer { stopping = false }
+        // 急停必须按当前的真实情况找出全部目标，不使用巡检缓存的结论。
+        ProcessInspector.invalidateInspectionCache()
         let settings = state.settings
         let inspection = await Task.detached { ProcessInspector.inspect(settings: settings) }.value
         guard state.enabled, state.lockedReason != nil, state.settings == settings else { return }

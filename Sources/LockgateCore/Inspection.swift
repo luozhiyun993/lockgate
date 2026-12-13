@@ -146,17 +146,25 @@ public enum ProcessInspector {
         InstallationDiscovery.desktopApplication(containingExecutable: path) != nil
     }
 
+    /// 可执行文件名（小写）。只做字符串处理：`URL(fileURLWithPath:)` 会为判断是否目录而访问文件系统，
+    /// 巡检要对每个进程取一次名字。
+    static func executableName(_ path: String) -> String {
+        (path as NSString).lastPathComponent.lowercased()
+    }
+
     static func hasUnresolvedCandidate(_ identity: ProcessIdentity, settings: LockgateSettings,
                                        uid: UInt32 = getuid(), cliExecutable: String? = nil,
                                        arguments: [String] = [], installations: ClaudeInstallations? = nil,
-                                       workingDirectory: String? = nil) -> Bool {
+                                       workingDirectory: String? = nil,
+                                       canonical: (String) -> String = InstallationDiscovery.canonical) -> Bool {
         guard identity.uid == uid, identity.pid != getpid(), !identity.executableVerified else { return false }
-        let name = URL(fileURLWithPath: identity.executable).lastPathComponent.lowercased()
-        let desktop = installations?.containsDesktopExecutable(identity.executable) ?? desktopPath(identity.executable)
+        let name = executableName(identity.executable)
+        let desktop = installations?.containsDesktopExecutable(identity.executable, canonical: canonical)
+            ?? desktopPath(identity.executable)
         if settings.protectDesktop, desktop || name == "claude" { return true }
         guard settings.protectCLI else { return false }
         if name == "claude" || identity.executable == cliExecutable { return true }
-        if let installations, installations.nativeExecutables.contains(InstallationDiscovery.canonical(identity.executable)) { return true }
+        if let installations, installations.nativeExecutables.contains(canonical(identity.executable)) { return true }
         return ["node", "bun"].contains(name) && isCLIEntrypoint(arguments, cliExecutable: cliExecutable,
             installations: installations, workingDirectory: workingDirectory)
     }
@@ -207,14 +215,16 @@ public enum ProcessInspector {
     public static func isProtected(_ identity: ProcessIdentity, settings: LockgateSettings,
                                    uid: UInt32 = getuid(), cliExecutable: String? = nil,
                                    arguments: [String] = [], installations: ClaudeInstallations? = nil,
-                                   workingDirectory: String? = nil) -> Bool {
+                                   workingDirectory: String? = nil,
+                                   canonical: (String) -> String = InstallationDiscovery.canonical) -> Bool {
         guard identity.uid == uid, identity.pid != getpid(), identity.executableVerified else { return false }
-        let desktop = installations?.containsDesktopExecutable(identity.executable) ?? desktopPath(identity.executable)
+        let desktop = installations?.containsDesktopExecutable(identity.executable, canonical: canonical)
+            ?? desktopPath(identity.executable)
         if settings.protectDesktop, desktop { return true }
         guard settings.protectCLI else { return false }
         if identity.executable == cliExecutable { return true }
-        if let installations, installations.nativeExecutables.contains(InstallationDiscovery.canonical(identity.executable)) { return true }
-        let name = URL(fileURLWithPath: identity.executable).lastPathComponent.lowercased()
+        if let installations, installations.nativeExecutables.contains(canonical(identity.executable)) { return true }
+        let name = executableName(identity.executable)
         return ["node", "bun"].contains(name) && isCLIEntrypoint(arguments, cliExecutable: cliExecutable,
             installations: installations, workingDirectory: workingDirectory)
     }
@@ -236,19 +246,22 @@ public enum ProcessInspector {
                          uid: UInt32 = getuid(), cliExecutable: String? = nil,
                          installations: ClaudeInstallations? = nil,
                          arguments: (Int32) -> [String], lifecycle: (Int32) -> ProcessLifecycle,
-                         workingDirectory: (Int32) -> String? = { _ in nil }) -> ProcessInspection {
+                         workingDirectory: (Int32) -> String? = { _ in nil },
+                         canonical: (String) -> String = InstallationDiscovery.canonical) -> ProcessInspection {
         var targets: [ProcessIdentity] = []
         var unresolved = 0
         for identity in processes where identity.uid == uid && identity.pid != getpid() {
-            let name = URL(fileURLWithPath: identity.executable).lastPathComponent.lowercased()
+            let name = executableName(identity.executable)
             let entryArguments = settings.protectCLI && ["node", "bun"].contains(name) ? arguments(identity.pid) : []
             let directory = entryArguments.count > 1 ? workingDirectory(identity.pid) : nil
             if isProtected(identity, settings: settings, uid: uid, cliExecutable: cliExecutable,
-                           arguments: entryArguments, installations: installations, workingDirectory: directory) {
+                           arguments: entryArguments, installations: installations, workingDirectory: directory,
+                           canonical: canonical) {
                 targets.append(identity)
             } else if hasUnresolvedCandidate(identity, settings: settings, uid: uid,
                                              cliExecutable: cliExecutable, arguments: entryArguments,
-                                             installations: installations, workingDirectory: directory) {
+                                             installations: installations, workingDirectory: directory,
+                                             canonical: canonical) {
                 // A process that has exited cannot send traffic and must not keep the gate closed.
                 if case .gone = lifecycle(identity.pid) { continue }
                 unresolved += 1
@@ -262,15 +275,32 @@ public enum ProcessInspector {
         guard let processes = snapshot() else {
             return ProcessInspection(targets: [], failureReason: "无法读取系统进程列表，启动门禁保持关闭。")
         }
-        let installations = InstallationDiscovery.discover(settings: settings, processes: processes)
+        // 巡检每 2 秒一次，绝大多数进程的路径和归属都没有变化：复用短时缓存的结论，
+        // 判定规则与 `InstallationDiscovery.discover` 完全相同。
+        let cache = InspectionCache.shared
+        let installations = cache.installations(settings: settings, processes: processes)
         return evaluate(processes, settings: settings, installations: installations,
-                        arguments: arguments, lifecycle: lifecycle, workingDirectory: workingDirectory)
+                        arguments: arguments, lifecycle: lifecycle, workingDirectory: workingDirectory,
+                        canonical: cache.canonical)
+    }
+
+    /// 丢弃巡检缓存，下一次检查完全重新读取。用于用户主动发起的检查，以及系统唤醒之后。
+    public static func invalidateInspectionCache() {
+        InspectionCache.shared.reset()
+    }
+
+    /// 最近一次安装位置扫描找到的 Claude Code 命令，最多滞后 `InspectionCache.lifetime` 秒。
+    /// 用于需要频繁读取的场合；启动 Claude Code 前请用 `claudeCommand(settings:)` 重新查找。
+    public static func recentClaudeCommand(settings: LockgateSettings = LockgateSettings()) -> URL? {
+        InspectionCache.shared.installedLocations(settings: settings).cliCommands.first
     }
 
     public static func inspectAllClaude(settings: LockgateSettings) -> ProcessInspection {
         var settings = settings
         settings.protectDesktop = true
         settings.protectCLI = true
+        // 用户主动触发的全量急停：不使用缓存。
+        invalidateInspectionCache()
         return inspect(settings: settings)
     }
 

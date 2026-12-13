@@ -15,10 +15,12 @@ public struct ClaudeInstallations {
         self.scriptEntrypoints = scriptEntrypoints
     }
 
-    public func containsDesktopExecutable(_ path: String) -> Bool {
-        let path = InstallationDiscovery.canonical(path)
+    /// `canonical` 可替换为带缓存的版本：巡检要对每个进程调用一次，默认实现每次都要访问文件系统。
+    public func containsDesktopExecutable(_ path: String,
+                                          canonical: (String) -> String = InstallationDiscovery.canonical) -> Bool {
+        let path = canonical(path)
         return desktopApplications.contains {
-            let root = InstallationDiscovery.canonical($0.appendingPathComponent("Contents").path) + "/"
+            let root = canonical($0.appendingPathComponent("Contents").path) + "/"
             return path.hasPrefix(root)
         }
     }
@@ -41,24 +43,54 @@ public enum InstallationDiscovery {
         return values
     }
 
+    /// 直接读取应用包的 Info.plist。不经过 `Bundle`：它在进程存活期间一直沿用第一次读到的内容，
+    /// 应用包被原地替换、或安装到一半时被读过一次之后，结论就再也不会更新。
+    static func bundleInfo(_ application: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: application.appendingPathComponent("Contents/Info.plist")),
+              data.count <= 1_048_576,
+              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return nil
+        }
+        return values
+    }
+
+    /// 应用包的主程序：`Contents/MacOS/<CFBundleExecutable>`，未声明时取应用包名称。
+    static func bundleExecutable(_ application: URL, info: [String: Any]) -> URL? {
+        let name = info["CFBundleExecutable"] as? String ?? application.deletingPathExtension().lastPathComponent
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\0") else { return nil }
+        return application.appendingPathComponent("Contents/MacOS").appendingPathComponent(name)
+    }
+
     public static func validatedDesktopApplication(_ url: URL) -> URL? {
         let url = URL(fileURLWithPath: canonical(url.path), isDirectory: true)
-        guard url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url),
-              bundle.bundleIdentifier == desktopBundleIdentifier,
-              let executable = bundle.executableURL,
+        guard url.pathExtension.lowercased() == "app", let info = bundleInfo(url),
+              info["CFBundleIdentifier"] as? String == desktopBundleIdentifier,
+              let executable = bundleExecutable(url, info: info),
               FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
         return url
     }
 
     public static func desktopApplication(containingExecutable path: String) -> URL? {
+        desktopMembership(containingExecutable: path).application
+    }
+
+    /// 与 `desktopApplication(containingExecutable:)` 结论相同，另外说明「不属于」是否确定。
+    /// 路径上的某个 `.app` 读不到标识，或标识是 Claude Desktop 但暂时不完整（例如正在安装或更新）时，
+    /// 结论不确定：下次检查可能就不同，调用方不应缓存。
+    static func desktopMembership(containingExecutable path: String) -> (application: URL?, definitive: Bool) {
         var parent = URL(fileURLWithPath: canonical(path)).deletingLastPathComponent()
+        var definitive = true
         for _ in 0..<24 {
-            if parent.pathExtension.lowercased() == "app", let app = validatedDesktopApplication(parent) { return app }
+            if parent.pathExtension.lowercased() == "app" {
+                if let app = validatedDesktopApplication(parent) { return (app, true) }
+                let identifier = bundleInfo(parent)?["CFBundleIdentifier"] as? String
+                if identifier == nil || identifier == desktopBundleIdentifier { definitive = false }
+            }
             let next = parent.deletingLastPathComponent()
             if next == parent { break }
             parent = next
         }
-        return nil
+        return (nil, definitive)
     }
 
     private static func versionBinDirectories(_ root: URL, suffix: String = "bin") -> [URL] {
@@ -161,6 +193,31 @@ public enum InstallationDiscovery {
                                 processes: [ProcessIdentity] = [],
                                 environment: [String: String] = ProcessInfo.processInfo.environment,
                                 home: URL = FileManager.default.homeDirectoryForCurrentUser) -> ClaudeInstallations {
+        adding(processes: processes,
+               to: installedLocations(settings: settings, environment: environment, home: home),
+               desktopLookup: desktopApplication(containingExecutable:))
+    }
+
+    /// 在已知安装位置的基础上，补上由运行中进程的可执行路径反推出的 Claude Desktop。
+    /// `desktopLookup` 可替换为带缓存的版本。
+    static func adding(processes: [ProcessIdentity], to located: ClaudeInstallations,
+                       desktopLookup: (String) -> URL?) -> ClaudeInstallations {
+        var result = located
+        var candidateSeen: Set<String> = []
+        let candidates = processes.filter { $0.uid == getuid() && $0.executableVerified }
+            .compactMap { desktopLookup($0.executable) }
+            // 同一个应用通常有多个辅助进程，逐个重复校验没有意义。
+            .filter { candidateSeen.insert($0.path).inserted }
+        var desktopSeen = Set(result.desktopApplications.map(\.path))
+        result.desktopApplications += candidates.compactMap(validatedDesktopApplication)
+            .filter { desktopSeen.insert($0.path).inserted }
+        return result
+    }
+
+    /// 不依赖进程列表的安装位置：设置中填写的路径、系统登记的 Claude Desktop、各处可找到的 CLI 命令。
+    static func installedLocations(settings: LockgateSettings,
+                                   environment: [String: String] = ProcessInfo.processInfo.environment,
+                                   home: URL = FileManager.default.homeDirectoryForCurrentUser) -> ClaudeInstallations {
         var result = ClaudeInstallations()
         var desktopCandidates: [URL] = []
         if !settings.desktopApplicationPath.isEmpty {
@@ -168,8 +225,6 @@ public enum InstallationDiscovery {
         }
         desktopCandidates += NSWorkspace.shared.urlsForApplications(withBundleIdentifier: desktopBundleIdentifier)
         desktopCandidates += NSRunningApplication.runningApplications(withBundleIdentifier: desktopBundleIdentifier).compactMap(\.bundleURL)
-        desktopCandidates += processes.filter { $0.uid == getuid() && $0.executableVerified }
-            .compactMap { desktopApplication(containingExecutable: $0.executable) }
         var desktopSeen: Set<String> = []
         result.desktopApplications = desktopCandidates.compactMap(validatedDesktopApplication)
             .filter { desktopSeen.insert($0.path).inserted }
