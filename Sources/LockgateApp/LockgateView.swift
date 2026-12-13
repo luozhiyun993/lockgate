@@ -36,6 +36,7 @@ struct LockgateView: View {
     @State private var bulkDomainText = ""
     @State private var bulkDomainMessage: String?
     @State private var reportFeedback: String?
+    @AppStorage(DockVisibility.defaultsKey) private var showInDock = true
     private let accent = Color(red: 0.13, green: 0.37, blue: 0.78)
 
     /// 只读取并解码一次。写成计算属性的话，每次界面刷新都会重新读文件、解码 PNG。
@@ -472,6 +473,12 @@ struct LockgateView: View {
             }
             Text("保护已锁定时，保存会按新规则完整重新检查网络、出口与进程，全部通过才解除锁定，否则保持锁定并显示新的原因。启动或解锁时若无法确认出口，门禁保持关闭。")
                 .font(.caption).foregroundStyle(.secondary)
+            card("Dock 图标", icon: "dock.rectangle") {
+                Toggle("在 Dock 栏显示图标", isOn: $showInDock)
+                    .onChange(of: showInDock) { DockVisibility.apply($0) }
+                Text("关闭后应用只留在菜单栏：关掉主窗口后，点击菜单栏的 Lockgate 图标并选择「打开控制面板」重新显示。此项立即生效，不需要点击保存。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

@@ -53,7 +53,7 @@ Overview also provides **Emergency-stop all Claude (一键急停全部 Claude)**
 
 Under **出口与规则**, the card **急停时一并关闭的软件** lets you add custom software (an `.app` bundle or a single executable). Automatic emergency stops, lockout enforcement and the one-click stop also terminate these apps and their helper processes. They are matched by executable path only and do not take part in the launch gate.
 
-Closing the window leaves the menu bar app running. Quitting stops monitoring and process enforcement. Reopening returns to observation mode while retaining any existing lockout. This version does not install a system daemon or enable launch at login.
+Closing the window leaves the menu bar app running. The **在 Dock 栏显示图标** toggle at the bottom of **出口与规则** hides the Dock icon (applied immediately); the app then lives only in the menu bar, and the window is reopened from the Lockgate menu bar icon via **打开控制面板**. Quitting stops monitoring and process enforcement. Reopening returns to observation mode while retaining any existing lockout. This version does not install a system daemon or enable launch at login.
 
 ## Token usage
 
