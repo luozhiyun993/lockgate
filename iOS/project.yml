@@ -1,0 +1,53 @@
+# Lockgate iOS 版的工程定义。修改后在本目录运行 `xcodegen` 重新生成 LockgateMobile.xcodeproj。
+# LockgateMobile/ 是同步文件夹：在里面增删源文件不需要重新生成工程。
+name: LockgateMobile
+options:
+  bundleIdPrefix: dev.local
+  developmentLanguage: zh-Hans
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  LockgateCore:
+    path: ..
+targets:
+  LockgateMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: LockgateMobile
+        type: syncedFolder
+    dependencies:
+      - package: LockgateCore
+        product: LockgateCore
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Lockgate
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # 用量服务端可以部署在局域网或内网穿透地址上，允许对 IP 和本地主机名使用 http。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 用于连接你部署在局域网内的用量服务端。
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.local.lockgate.mobile
+        PRODUCT_NAME: Lockgate
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
