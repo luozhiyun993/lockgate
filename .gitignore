@@ -2,3 +2,6 @@
 dist/
 .DS_Store
 .swiftpm/
+xcuserdata/
+server/lockgate-usage-server
+server/data/
