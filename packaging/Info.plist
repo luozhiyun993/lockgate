@@ -11,6 +11,7 @@
     <key>CFBundleVersion</key><string>15</string>
     <key>NSSystemExtensionUsageDescription</key><string>允许在代理失效时阻断受保护的 Claude 网络连接。</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string></string>
 </dict></plist>

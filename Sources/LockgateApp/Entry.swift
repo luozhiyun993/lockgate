@@ -26,10 +26,12 @@ struct LockgateApp: App {
     // 不用 @StateObject：App 本身不需要跟着模型刷新，否则模型每次变化都会让整个场景
     // （含主窗口的尺寸与布局）重新计算，窗口关着时也一样。需要状态的视图各自观察模型。
     private let model = LockgateModel()
+    /// 放在应用一级：开启多设备同步后，主窗口关着时也要继续在后台上传用量。
+    private let usage = TokenUsageModel()
 
     var body: some Scene {
         Window("Lockgate", id: "main") {
-            LockgateView(model: model)
+            LockgateView(model: model, usage: usage)
                 .frame(minWidth: 980, minHeight: 720)
                 .modifier(MainWindowReopenHandler(delegate: appDelegate))
                 .onAppear {
@@ -109,9 +111,9 @@ enum CLIEntry {
                     fail("没有可确认的系统代理或隧道路径。")
                     return
                 }
-                let exit = await ExitInspector.inspect(transport: transport)
+                let exits = await ExitInspector.inspect(transport: transport)
                 let confirmed = LocalInspector.inspectConnection()
-                let decision = LockgatePolicy.evaluate(settings: original.settings, local: confirmed.health, exit: exit)
+                let decision = LockgatePolicy.evaluate(settings: original.settings, local: confirmed.health, exits: exits)
                 let current = try store.load()
                 guard confirmed.transport == transport, current.settings == original.settings, current.permitsLaunch(decision),
                       let command = ProcessInspector.claudeCommand(settings: current.settings) else {

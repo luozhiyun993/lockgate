@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// 进程巡检专用的短时缓存。
@@ -149,3 +150,4 @@ final class InspectionCache {
                                             desktopLookup: desktopApplication(containingExecutable:))
     }
 }
+#endif

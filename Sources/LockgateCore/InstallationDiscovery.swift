@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -253,3 +254,4 @@ public enum InstallationDiscovery {
         return result
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 
@@ -58,40 +59,6 @@ public struct LockgateSettings: Codable, Equatable {
     }
 }
 
-public enum IPAddress {
-    public static func normalized(_ value: String) -> String? {
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        var ipv4 = in_addr()
-        var ipv6 = in6_addr()
-        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        if inet_pton(AF_INET, value, &ipv4) == 1 {
-            guard inet_ntop(AF_INET, &ipv4, &buffer, socklen_t(buffer.count)) != nil else { return nil }
-        } else if inet_pton(AF_INET6, value, &ipv6) == 1 {
-            guard inet_ntop(AF_INET6, &ipv6, &buffer, socklen_t(buffer.count)) != nil else { return nil }
-        } else {
-            return nil
-        }
-        return String(cString: buffer)
-    }
-
-    public static func isPublic(_ value: String) -> Bool {
-        guard let normalized = normalized(value) else { return false }
-        if normalized.contains(":") {
-            guard let first = normalized.split(separator: ":").first,
-                  let prefix = UInt16(first, radix: 16) else { return false }
-            return (0x2000...0x3fff).contains(prefix) && !normalized.hasPrefix("2001:db8:")
-        }
-        let bytes = normalized.split(separator: ".").compactMap { Int($0) }
-        guard bytes.count == 4 else { return false }
-        return !(bytes[0] == 0 || bytes[0] == 10 || bytes[0] == 127 || bytes[0] >= 224
-            || (bytes[0] == 169 && bytes[1] == 254)
-            || (bytes[0] == 172 && (16...31).contains(bytes[1]))
-            || (bytes[0] == 192 && bytes[1] == 168)
-            || (bytes[0] == 100 && (64...127).contains(bytes[1]))
-            || (bytes[0] == 198 && (18...19).contains(bytes[1])))
-    }
-}
-
 public enum LocalHealth: Equatable {
     case healthy(interface: String)
     case unsafe(String)
@@ -141,36 +108,51 @@ public enum ProcessHealth: Equatable {
     }
 }
 
-public struct ExitObservation: Equatable {
-    public let ip: String
-    public let country: String
-    public let timestamp: Date
+public enum ExitHealth: Equatable, Sendable {
+    case known(ExitObservation)
+    case unknown(String)
+}
 
-    public init(ip: String, country: String, timestamp: Date = Date()) {
-        self.ip = ip
-        self.country = country
-        self.timestamp = timestamp
-    }
+/// 访问某个参考域名时测到的出口。
+public struct ExitCheck: Equatable, Sendable {
+    public let host: String
+    public let health: ExitHealth
 
-    public static func parse(_ text: String, now: Date = Date()) -> ExitObservation? {
-        var fields: [String: String] = [:]
-        for line in text.split(separator: "\n") {
-            let pair = line.split(separator: "=", maxSplits: 1).map(String.init)
-            guard pair.count == 2 else { continue }
-            if fields[pair[0]] != nil { return nil }
-            fields[pair[0]] = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard let rawIP = fields["ip"], let ip = IPAddress.normalized(rawIP),
-              IPAddress.isPublic(ip), let country = fields["loc"],
-              country.count == 2, country != "XX", country != "T1",
-              country.utf8.allSatisfy({ (65...90).contains($0) }) else { return nil }
-        return ExitObservation(ip: ip, country: country, timestamp: now)
+    public init(host: String, health: ExitHealth) {
+        self.host = host
+        self.health = health
     }
 }
 
-public enum ExitHealth: Equatable {
-    case known(ExitObservation)
-    case unknown(String)
+/// 一轮出口检测的结果：`ExitInspector.referenceHosts` 里的每个域名各测一次。
+/// 代理的分流规则可能让不同域名走不同节点，所以规则要求每个域名的出口都符合，而不是只看其中一个。
+public struct ExitStatus: Equatable, Sendable {
+    public var checks: [ExitCheck]
+
+    public init(checks: [ExitCheck]) {
+        self.checks = checks
+    }
+
+    /// 还没有可用的检测结果。
+    public static func unknown(_ reason: String) -> ExitStatus {
+        ExitStatus(checks: [ExitCheck(host: "", health: .unknown(reason))])
+    }
+
+    /// 各参考域名里实际测到的出口，按参考域名的顺序。
+    public var observed: [(host: String, observation: ExitObservation)] {
+        checks.compactMap { check in
+            if case .known(let observation) = check.health { return (check.host, observation) }
+            return nil
+        }
+    }
+
+    /// 界面和「出口 IP 是否变化」使用的出口：全部参考域名都测到时取第一个，否则为未确认及其原因。
+    public var summary: ExitHealth {
+        for check in checks {
+            if case .unknown = check.health { return check.health }
+        }
+        return checks.first?.health ?? .unknown("等待出口检测。")
+    }
 }
 
 public enum Decision: Equatable {
@@ -188,28 +170,43 @@ public enum Decision: Equatable {
 }
 
 public enum LockgatePolicy {
+    /// 只有一个出口结果时的写法，等价于只含这一个结果的 `ExitStatus`。
     public static func evaluate(settings: LockgateSettings, local: LocalHealth,
                                 exit: ExitHealth, processes: ProcessHealth? = nil, previousIP: String? = nil,
                                 now: Date = Date()) -> Decision {
+        evaluate(settings: settings, local: local, exits: ExitStatus(checks: [ExitCheck(host: "", health: exit)]),
+                 processes: processes, previousIP: previousIP, now: now)
+    }
+
+    /// 测到的每个出口都必须符合规则：任何一个参考域名的出口地区或指定 IP 不符就急停，即使别的域名没测到。
+    /// 没测到的域名只让门禁等待，不急停。
+    public static func evaluate(settings: LockgateSettings, local: LocalHealth,
+                                exits: ExitStatus, processes: ProcessHealth? = nil, previousIP: String? = nil,
+                                now: Date = Date()) -> Decision {
         if let error = settings.validationError { return .wait(error) }
         if case .unsafe(let reason) = local { return .trip(reason) }
-        if case .known(let observation) = exit {
+        let observed = exits.observed
+        // 所有域名都测到、而且走同一个出口时，原因沿用原来的写法；出口不同或有域名没测到时写明是哪个域名，
+        // 方便对照代理的分流规则，也不会把「这个域名不符」读成「整体出口不符」。
+        let uniform = observed.count == exits.checks.count && Set(observed.map(\.observation.ip)).count <= 1
+        for (host, observation) in observed {
             guard now.timeIntervalSince(observation.timestamp) >= -5,
                   now.timeIntervalSince(observation.timestamp) <= 25 else {
                 return .wait("出口信息已过期，等待重新检测。")
             }
+            let subject = uniform || host.isEmpty ? "出口" : "访问 \(host) 的出口"
             if settings.pinEnabled,
                IPAddress.normalized(settings.pinnedIP) != IPAddress.normalized(observation.ip) {
-                return .trip("出口 IP 与手动指定的地址不一致。")
+                return .trip("\(subject) IP 与手动指定的地址不一致。")
             }
             if observation.country != settings.country {
-                return .trip("出口地区为 \(observation.country)，目标地区为 \(settings.country)。")
+                return .trip("\(subject)地区为 \(observation.country)，目标地区为 \(settings.country)。")
             }
         }
         if case .unknown(let reason) = local { return .wait(reason) }
         if let reason = processes?.blockingReason { return .wait(reason) }
-        guard case .known(let observation) = exit else {
-            if case .unknown(let reason) = exit { return .wait(reason) }
+        guard case .known(let observation) = exits.summary else {
+            if case .unknown(let reason) = exits.summary { return .wait(reason) }
             return .wait("等待出口检测。")
         }
         if let previousIP, previousIP != observation.ip {
@@ -284,3 +281,4 @@ public struct StateStore {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
+#endif

@@ -18,6 +18,84 @@ final class LockgatePolicyTests: XCTestCase {
         XCTAssertTrue(changed.mayLaunch)
     }
 
+    // MARK: 多个参考域名
+
+    private func exits(_ checks: (String, ExitHealth)...) -> ExitStatus {
+        ExitStatus(checks: checks.map { ExitCheck(host: $0.0, health: $0.1) })
+    }
+
+    func testEveryReferenceHostMustMatchTheTargetCountry() {
+        let settings = LockgateSettings()
+        let same = exits(("api.anthropic.com", exit()), ("claude.ai", exit()))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: same, now: now), .allow)
+
+        // 分流规则把 claude.ai 送去了别的地区：第一个域名正常也要急停，并写明是哪个域名。
+        let split = exits(("api.anthropic.com", exit()), ("claude.ai", exit("9.9.9.9", "HK")))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: split, now: now),
+                       .trip("访问 claude.ai 的出口地区为 HK，目标地区为 JP。"))
+
+        // 所有域名走同一个出口时，原因保持原来的写法。
+        let wrong = exits(("api.anthropic.com", exit("8.8.8.8", "US")), ("claude.ai", exit("8.8.8.8", "US")))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: wrong, now: now),
+                       .trip("出口地区为 US，目标地区为 JP。"))
+    }
+
+    func testDifferentExitsInTheTargetCountryAreAllowedUnlessPinned() {
+        var settings = LockgateSettings()
+        let split = exits(("api.anthropic.com", exit("8.8.8.8")), ("claude.ai", exit("9.9.9.9")))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: split, now: now), .allow)
+        // 「出口 IP 是否变化」只跟第一个域名的出口比。
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: split, previousIP: "8.8.8.8", now: now), .allow)
+
+        settings.pinEnabled = true
+        settings.pinnedIP = "8.8.8.8"
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: split, now: now),
+                       .trip("访问 claude.ai 的出口 IP 与手动指定的地址不一致。"))
+    }
+
+    func testUnreachableReferenceHostWaitsButDoesNotHideAMismatchElsewhere() {
+        let settings = LockgateSettings()
+        let timeout = ExitHealth.unknown("访问 claude.ai 时网络不通或出口检测超时；继续检测，不急停。")
+
+        // 一个域名没测到、另一个正常：不急停，但门禁不放行。
+        let partial = exits(("api.anthropic.com", exit()), ("claude.ai", timeout))
+        let waiting = LockgatePolicy.evaluate(settings: settings, local: healthy, exits: partial, now: now)
+        XCTAssertEqual(waiting, .wait("访问 claude.ai 时网络不通或出口检测超时；继续检测，不急停。"))
+        XCTAssertFalse(waiting.mayLaunch)
+
+        // 一个域名没测到、另一个测到的地区不符：照样急停，并写明是哪个域名（不能读成整体出口不符）。
+        let apiTimeout = ExitHealth.unknown("访问 api.anthropic.com 时网络不通或出口检测超时；继续检测，不急停。")
+        let leaking = exits(("api.anthropic.com", apiTimeout), ("claude.ai", exit("9.9.9.9", "CN")))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: leaking, now: now),
+                       .trip("访问 claude.ai 的出口地区为 CN，目标地区为 JP。"))
+
+        // 指定出口 IP 同理。
+        var pinned = settings
+        pinned.pinEnabled = true
+        pinned.pinnedIP = "8.8.8.8"
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: pinned, local: healthy,
+                                               exits: exits(("api.anthropic.com", apiTimeout), ("claude.ai", exit("9.9.9.9"))), now: now),
+                       .trip("访问 claude.ai 的出口 IP 与手动指定的地址不一致。"))
+
+        // 还没有任何结果。
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: .unknown("正在检测出口…"), now: now),
+                       .wait("正在检测出口…"))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy, exits: ExitStatus(checks: []), now: now),
+                       .wait("等待出口检测。"))
+    }
+
+    func testStaleObservationOnAnyReferenceHostCannotLaunchOrTrip() {
+        let settings = LockgateSettings()
+        let old = ExitHealth.known(ExitObservation(ip: "9.9.9.9", country: "US", timestamp: now.addingTimeInterval(-26)))
+        // 过期的结果不作数：即使它不符合规则也只等待重新检测，不急停。
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy,
+                                               exits: exits(("api.anthropic.com", exit()), ("claude.ai", old)), now: now),
+                       .wait("出口信息已过期，等待重新检测。"))
+        XCTAssertEqual(LockgatePolicy.evaluate(settings: settings, local: healthy,
+                                               exits: exits(("api.anthropic.com", old), ("claude.ai", exit())), now: now),
+                       .wait("出口信息已过期，等待重新检测。"))
+    }
+
     func testWrongCountryTrips() {
         let result = LockgatePolicy.evaluate(settings: LockgateSettings(), local: healthy, exit: exit("8.8.8.8", "US"), now: now)
         guard case .trip = result else { return XCTFail("Country mismatch must trip") }

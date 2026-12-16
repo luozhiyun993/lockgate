@@ -18,7 +18,7 @@ final class LockgateModel: ObservableObject {
     @Published var local: LocalHealth = .unknown("正在读取系统代理与路由状态…")
     @Published private(set) var processHealth: ProcessHealth = .unknown("正在读取受保护进程…")
     @Published private(set) var transport: NetworkTransport?
-    @Published var exit: ExitHealth = .unknown("正在检测出口…")
+    @Published var exit: ExitStatus = .unknown("正在检测出口…")
     @Published var events: [LockgateEvent] = []
     @Published var notice = ""
     @Published var checking = false
@@ -138,7 +138,7 @@ final class LockgateModel: ObservableObject {
     }
 
     var decision: Decision {
-        LockgatePolicy.evaluate(settings: state.settings, local: networkStatus, exit: exit,
+        LockgatePolicy.evaluate(settings: state.settings, local: networkStatus, exits: exit,
                                 processes: processStatus, previousIP: state.lastIP)
     }
 
@@ -165,9 +165,16 @@ final class LockgateModel: ObservableObject {
         }
     }
 
+    /// 界面显示的当前出口：全部参考域名都测到时，取第一个域名的出口。
     var currentObservation: ExitObservation? {
-        if case .known(let result) = exit { return result }
+        if case .known(let result) = exit.summary { return result }
         return nil
+    }
+
+    /// 出口与当前出口不同的参考域名：代理把它分流到了另一个节点。
+    var divergentExits: [(host: String, observation: ExitObservation)] {
+        guard let current = currentObservation else { return [] }
+        return exit.observed.filter { $0.observation.ip != current.ip }
     }
 
     var networkGuidance: String {
@@ -188,13 +195,22 @@ final class LockgateModel: ObservableObject {
         let arch = "Intel"
         #endif
         let settings = state.settings
-        let exitText: String
-        switch exit {
+        var exitText: String
+        switch exit.summary {
         case .known(let observation):
             exitText = "\(DiagnosticReport.maskedIP(observation.ip)) · 地区 \(observation.country) · 检测于 "
                 + observation.timestamp.formatted(date: .omitted, time: .standard)
         case .unknown(let reason):
             exitText = "未确认 · \(reason)"
+        }
+        for item in divergentExits {
+            exitText += "；\(item.host) 走另一个出口 \(DiagnosticReport.maskedIP(item.observation.ip)) · 地区 \(item.observation.country)"
+        }
+        if currentObservation == nil {
+            // 有域名没测到时，已经测到的那些照样写出来：急停可能正是因为其中一个。
+            for item in exit.observed {
+                exitText += "；已测到 \(item.host)：\(DiagnosticReport.maskedIP(item.observation.ip)) · 地区 \(item.observation.country)"
+            }
         }
         let summary: [(String, String)] = [
             ("版本", version),
@@ -337,35 +353,30 @@ final class LockgateModel: ObservableObject {
         exit = result
         lastChecked = Date()
         lastNetworkUpdate = Date()
-        switch result {
+        switch result.summary {
         case .known(let observation):
             if let previous = state.lastIP, previous != observation.ip {
                 record("出口 IP 发生变化；当前地区 \(observation.country)。")
             }
-            if case .wait = decision {} else { recordNetworkResult(observation) }
-        case .unknown(let reason): record(reason)
+            if case .wait = decision {} else { recordNetworkResult() }
+        case .unknown(let reason):
+            // 有域名没测到、但测到的出口已经不符合规则时，原因由随后的锁定记录说明；这里不再记一条「不急停」。
+            if case .trip = decision {} else { record(reason) }
         }
         applyDecision()
-        if case .known(let observation) = result, state.lastIP != observation.ip { state.lastIP = observation.ip }
+        if case .known(let observation) = result.summary, state.lastIP != observation.ip { state.lastIP = observation.ip }
         persist()
         if state.enabled, state.lockedReason != nil { await enforceLock() }
     }
 
     /// 添加一个或多个域名。返回无法识别的条目（供界面保留修改）和提示；全部添加成功时提示为 nil。
     func addProbeDomains(_ text: String) -> (invalid: [String], message: String?) {
-        let parsed = ProbeDomain.parseList(text)
-        let added = parsed.domains.filter { !probeDomains.contains($0) }
-        let duplicates = parsed.domains.count - added.count
-        if !added.isEmpty {
-            probeDomains.append(contentsOf: added)
+        let result = ProbeDomain.merge(text, into: probeDomains)
+        if !result.added.isEmpty {
+            probeDomains.append(contentsOf: result.added)
             UserDefaults.standard.set(probeDomains, forKey: Self.probeDomainsKey)
         }
-        var parts: [String] = []
-        if !added.isEmpty, duplicates > 0 || !parsed.invalid.isEmpty { parts.append("已添加 \(added.count) 个") }
-        if duplicates > 0 { parts.append("\(duplicates) 个已在列表中") }
-        if !parsed.invalid.isEmpty { parts.append("\(parsed.invalid.count) 个格式无效：\(parsed.invalid.joined(separator: "、"))") }
-        if parsed.domains.isEmpty, parsed.invalid.isEmpty { parts.append("没有可添加的域名") }
-        return (parsed.invalid, parts.isEmpty ? nil : parts.joined(separator: "；") + "。")
+        return (result.invalid, result.message)
     }
 
     /// 把推荐清单中尚未添加的域名追加到列表末尾，不删除已有域名。
@@ -389,21 +400,7 @@ final class LockgateModel: ObservableObject {
         domainProbeNote = nil
         defer { probingDomains = false }
         let domains = probeDomains
-        // 域名数量不限，但同时最多 8 个请求，避免列表很长时一次性向代理打出大量连接。
-        let results = await withTaskGroup(of: (String, DomainProbeResult).self) { group in
-            var pending = domains.makeIterator()
-            func enqueueNext() {
-                guard let domain = pending.next() else { return }
-                group.addTask { (domain, await ExitInspector.inspect(domain: domain, transport: requestTransport)) }
-            }
-            for _ in 0..<8 { enqueueNext() }
-            var collected: [String: DomainProbeResult] = [:]
-            for await (domain, result) in group {
-                collected[domain] = result
-                enqueueNext()
-            }
-            return collected
-        }
+        let results = await ExitInspector.inspect(domains: domains, proxy: requestTransport.proxyDictionary)
         guard transport == requestTransport else {
             domainProbeNote = "检测期间网络路径发生变化，结果已丢弃，请重新检测。"
             return
@@ -424,8 +421,11 @@ final class LockgateModel: ObservableObject {
             + "\(reachable) 个可连接但无法回显 IP，\(failed) 个连接失败。")
     }
 
-    private func recordNetworkResult(_ observation: ExitObservation) {
-        let entry = "出口检测完成：\(observation.country) · \(decision.mayLaunch ? "规则通过" : "规则未通过")。"
+    private func recordNetworkResult() {
+        // 各域名的出口地区不同时都写出来，否则会出现「JP · 规则未通过」这种看不出原因的记录。
+        var countries: [String] = []
+        for item in exit.observed where !countries.contains(item.observation.country) { countries.append(item.observation.country) }
+        let entry = "出口检测完成：\(countries.joined(separator: "、")) · \(decision.mayLaunch ? "规则通过" : "规则未通过")。"
         if !events.prefix(5).contains(where: { $0.text == entry }) { record(entry) }
     }
 

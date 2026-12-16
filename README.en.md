@@ -17,6 +17,8 @@ A native macOS desktop app that checks the proxy environment used by Claude with
 - Network timeouts leave existing Claude processes running while blocking new managed launches.
 - Isolated fault simulations, an explicitly confirmed real emergency-stop test, a read-only diagnostic tool, and local event history.
 - Token usage panel: token consumption and estimated cost recorded on this Mac, broken down by agent (Claude Code / Codex), Claude Code subagent, model, project, and day.
+- Optional multi-device usage sync: several Macs upload per-day usage totals to a server you host, and the iOS app shows them together.
+- iOS app (`iOS/`): checks the exit IP and region for a list of domains and shows token usage from your Macs. It has no launch gate or emergency stop.
 
 The current interface is in Simplified Chinese. This English README documents the same behavior.
 
@@ -33,6 +35,22 @@ The design is an opt-in network-blocking switch with default Claude addresses, c
 The signed extension is designed to block selected Claude processes' outbound flows, including local proxy connections, after a confirmed unsafe proxy or exit. Recovery remains manual. Probe timeouts retain a previously approved connection state. Closing the window retains protection; normal pause or quit disables filtering first. Losing the host heartbeat for approximately eight seconds blocks identified protected flows. Close existing Claude sessions before first activation.
 
 Source compilation and policy tests are verified; **signed system-extension interception has not been validated on a real system**. Unknown process identities, unavailable hostnames, pre-existing connections and proxy forwarding limit coverage. See [network filter setup and acceptance tests](docs/network-filter.md) for signing prerequisites and limitations.
+
+## Install
+
+Install the released build with Homebrew (requires macOS 13 or later):
+
+```sh
+brew install --cask luozhiyun993/tap/lockgate
+```
+
+Homebrew 7 and later only load third-party taps you have trusted; if the command above is refused, run `brew trust luozhiyun993/tap` first. The release is ad-hoc signed and not notarized, so macOS blocks the first launch. To allow it:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Lockgate.app
+```
+
+You can also download the DMG from [Releases](https://github.com/luozhiyun993/lockgate/releases) and install it manually.
 
 ## Build and run
 
@@ -57,13 +75,25 @@ Closing the window leaves the menu bar app running. The **在 Dock 栏显示图�
 
 ## Token usage
 
-The "Token 用量" page parses local session logs read-only (`~/.claude/projects`, `~/.codex/sessions`). Usage counting makes no network requests, does not read conversation content, and is independent of the protection state. Switch between estimated cost and token views and filter by today / 7 days / 30 days / all; the page has a trend chart, a five-week calendar heatmap, and breakdowns by model / directory / subagent / day; while the page is open it re-reads appended log lines about every 30 seconds, and can be refreshed manually; it never calls any vendor API.
+The "Token 用量" page parses local session logs read-only (`~/.claude/projects`, `~/.codex/sessions`). Usage counting does not read conversation content and is independent of the protection state; unless you turn on multi-device sync (below), usage never leaves this Mac. Switch between estimated cost and token views and filter by today / 7 days / 30 days / all; the page has a trend chart, a five-week calendar heatmap, and breakdowns by model / directory / subagent / day; while the page is open it re-reads appended log lines about every 30 seconds, and can be refreshed manually; it never calls any vendor API.
 
 - Input, output, cache-read, and cache-write tokens do not overlap; Codex logs report cached tokens inside input, so they are split apart.
 - A request that appears more than once in the logs, or is copied into a resumed session, is counted once.
 - Counted usage is cached in `~/Library/Application Support/Lockgate/token-usage-cache.plist`, so later refreshes only read newly appended log lines; usage already cached survives an agent pruning its old logs (Claude Code keeps about 30 days by default). "清空用量缓存" at the bottom of the page recounts from the logs still on disk, which drops usage that only existed in the cache. Logs pruned before the first count cannot be recovered. Claude Desktop does not record usage locally.
 - Cost is an estimate at public standard API rates (built-in price table; its check date is shown at the bottom of the page). It distinguishes Claude 5-minute / 1-hour cache writes and fast mode, and ignores long-context surcharges; subscription plans and third-party relays bill differently. Models without a known price are excluded from cost and marked "+"; click "更新价格表" at the bottom of the page to update prices: only on click, it downloads the public price file maintained by the LiteLLM project from GitHub, with no credentials, and stores it as `model-prices-remote.json` in the same directory (delete that file to return to built-in prices). You can also add or override prices by hand, with highest priority, in `~/Library/Application Support/Lockgate/model-prices.json` as `{"model-id": {"input": 2, "output": 10, "cacheRead": 0.1}}` (USD per million tokens).
 - `swift run lockgate-diagnostics --usage` prints the same summary in a terminal.
+
+### Multi-device sync and the iOS app
+
+With several Macs, you can collect their usage in one place and read it on your phone:
+
+1. Run the usage server in `server/` on a machine you control (Go standard library only, no database) and give it an access token.
+2. On each Mac, turn on "多设备同步" at the bottom of the "Token 用量" page and enter the same server address and token. Days whose content changed are then uploaded about every 5 minutes, including while the main window is closed.
+3. Open `iOS/LockgateMobile.xcodeproj` in Xcode, install the app on your phone, and enter the same address and token under "设置".
+
+Sync is off by default. What is uploaded is per-day totals (date, agent, model, subagent type, the four token counts, and estimated cost), with no conversation content, session identifiers, or full paths; project directory names are uploaded only if you tick the separate option, and only the last path component. The iOS app also has an "出口检测" page: it requests `/cdn-cgi/trace` on a list of domains over the phone's current network and shows the current exit plus each domain's exit IP, region, and latency. The iOS app only checks and displays; it has no launch gate or emergency stop.
+
+Deployment, address requirements (public hostnames must use HTTPS), the uploaded fields, and the API are described in [docs/usage-sync.md](docs/usage-sync.md), currently in Chinese.
 
 ## Protection rules
 
@@ -92,8 +122,8 @@ A lock remains until the user requests recovery and fresh checks pass. Pausing p
 - With no system proxy, verifies that routes to both `1.1.1.1` and `8.8.8.8` use existing `utun`, `tun`, `ppp`, `ipsec`, or `wg` interfaces. An unrelated virtual interface alone does not pass.
 - PAC/autodiscovery, SOCKS-only, HTTP-only, conflicting per-interface settings, and ambiguous bypass rules remain unknown. IP/subnet exceptions and wildcard exceptions outside `.local` are conservatively blocked. Compatibility depends on network mode, not client branding.
 - Missing routes, interface transitions, and proxy timeouts wait for retry. Confirmed non-tunnel routes or connection refusal trigger a local fault.
-- Reads `ip` and `loc` from `https://www.cloudflare.com/cdn-cgi/trace` over the selected transport. Path changes invalidate previous exit observations.
-- "Overview → Per-domain exits" lists several domains (default withpersona.com, claude.ai, api.anthropic.com) and requests `https://<domain>/cdn-cgi/trace` for each over the same transport, showing the exit IP and region that the proxy rules use for that domain and whether it matches the current exit. "批量添加…" accepts many domains at once, separated by newlines, spaces, commas or semicolons; URLs are reduced to their host. Only Cloudflare-fronted domains can report an exit IP; other domains that return any HTTP response are shown as reachable with latency, without an exit IP. Redirects are not followed. "添加推荐域名" adds common Claude-related domains (the same list cleanip.io/claude probes). It runs once after the network path is first confirmed at launch, then only when you click "检测". Results are diagnostic only and do not affect the gate.
+- Reads `ip` and `loc` from `/cdn-cgi/trace` on `api.anthropic.com`, `claude.ai` and `platform.claude.com` over the selected transport. These are hosts Claude Code and Claude Desktop actually use; the trace is answered by Cloudflare's edge and carries no credentials. Every exit must satisfy the rules: a region or pinned-IP mismatch on any host trips, which also catches proxy rules that route the hosts through different nodes; a host that cannot be observed only makes the gate wait. When all hosts are observed, the "current exit" shown is the first host's and any host using a different exit is called out separately; otherwise the card says some hosts were not observed and lists the exits that were. With a pinned exit IP, every host's exit must equal that address. Path changes invalidate previous exit observations.
+- "Overview → Per-domain exits" lists several domains (default withpersona.com, claude.ai, api.anthropic.com) and requests `https://<domain>/cdn-cgi/trace` for each over the same transport, showing the exit IP and region that the proxy rules use for that domain and whether it matches the current exit. "批量添加…" accepts many domains at once, separated by newlines, spaces, commas or semicolons; URLs are reduced to their host. Only Cloudflare-fronted domains can report an exit IP; other domains that return any HTTP response are shown as reachable with latency, without an exit IP. Redirects are not followed. "添加推荐域名" adds common Claude-related domains (the same list cleanip.io/claude probes). It runs once after the network path is first confirmed at launch, then only when you click "检测". Results from this list are diagnostic only and do not affect the gate; the gate uses the three fixed hosts above.
 - In system proxy mode, launch Claude Code through this app: the launcher sets proxy environment variables and clears stale proxy/bypass variables. Externally launched CLIs may ignore system settings. Desktop applications must themselves follow the system proxy; custom application proxies and routing rules need separate validation.
 
 ## Protected applications and launching
@@ -123,9 +153,10 @@ swift test --disable-sandbox
 bash scripts/verify-discovery.sh
 swift run lockgate-diagnostics --list-installations
 swift run lockgate-diagnostics --network
+(cd server && go test ./...)
 ```
 
-Tests cover country/IP policy, unknown network states, persistent locks, manual recovery, stale observations, process matching, and identity revalidation. The automated termination test only terminates a disposable `/bin/sleep` child that the test itself created.
+Tests cover country/IP policy, unknown network states, persistent locks, manual recovery, stale observations, process matching, and identity revalidation, plus the usage-sync data format, request logic, and server API. The automated termination test only terminates a disposable `/bin/sleep` child that the test itself created.
 
 Diagnostics do not launch or terminate Claude and do not write protection state. Network requests are disabled by default; `--network` enables the Cloudflare lookup. Public IP output is hidden unless `--show-ip` is also provided.
 
@@ -139,21 +170,25 @@ Additional acceptance steps and verification results are in [docs/testing.md](do
 ## Project structure
 
 ```text
-Sources/LockgateCore/          Inspection, process matching, policy, persistence
+Sources/LockgateCore/          Inspection, process matching, policy, persistence; exit probe and usage sync are shared with iOS
 Sources/LockgateApp/           SwiftUI interface, monitoring, protected launches
 Sources/LockgateDiagnostics/   Read-only diagnostic CLI
 Tests/LockgateCoreTests/       Policy and process termination tests
+iOS/                          iOS app: exit checks and multi-device usage
+server/                       Usage server (Go)
 scripts/                      App packaging and icon rendering
 packaging/                    macOS bundle metadata
 assets/                       README icon
 docs/                         Requirements, test procedures, verification notes
 ```
 
-The source repository excludes `.build/`, `dist/`, personal protection settings, and runtime logs. Build the application locally using the commands above.
+The source repository excludes `.build/`, `dist/`, personal protection settings, server data, and runtime logs. Build the application locally using the commands above.
 
 ## Data and limitations
 
 Settings and lock state are stored in `~/Library/Application Support/Lockgate/state.json`; on first run, existing settings and lock state are copied from the former `AgentAccountGuardian` directory. Events are stored in `events.json` in the same directory, with up to 200 entries. The directory uses mode 0700 and files use 0600. Settings contain the expected IP and last observed IP; events do not record account credentials, subscription URLs, or complete process arguments. The app does not read Claude passwords, cookies, or Keychain items. The events page can copy or export a plain-text report with a status summary and all events for sharing; exit IPs keep only their first two octets and home-directory paths are replaced with `~`.
+
+With multi-device usage sync turned on, the server address and access token are stored in `usage-sync.json` in the same directory (mode 0600), and per-day usage totals are sent to the server you entered; the iOS app keeps its token in the system Keychain. Protection state, exit IPs, and events are never uploaded.
 
 Ordinary builds retain process-level protection. Packets may be sent between a fault and process termination. Without an active signed filter extension, protection is unavailable when the app is not running, is forcibly stopped, or the system is asleep. The optional experimental filter has the limitations described above. Continuing to run during an unknown network state is an intentional availability trade-off, not a guarantee against direct connections.
 

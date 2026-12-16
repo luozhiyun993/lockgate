@@ -23,7 +23,8 @@ private enum Page: String, CaseIterable {
 
 struct LockgateView: View {
     @ObservedObject var model: LockgateModel
-    @StateObject private var usage = TokenUsageModel()
+    /// 不在这里观察：用量变化只需要刷新「Token 用量」页自己。
+    let usage: TokenUsageModel
     @State private var page: Page = .overview
     @State private var draft: LockgateSettings
     @State private var confirmEnable = false
@@ -46,8 +47,9 @@ struct LockgateView: View {
         return NSApplication.shared.applicationIconImage
     }()
 
-    init(model: LockgateModel) {
+    init(model: LockgateModel, usage: TokenUsageModel) {
         self.model = model
+        self.usage = usage
         _draft = State(initialValue: model.state.settings)
     }
 
@@ -244,6 +246,20 @@ struct LockgateView: View {
                     if let observation = model.currentObservation {
                         Text(observation.ip).font(.system(size: 17, weight: .medium, design: .monospaced)).textSelection(.enabled)
                         Text("地区 \(observation.country)  /  目标 \(model.state.settings.country)").font(.caption).foregroundStyle(.secondary)
+                        ForEach(model.divergentExits, id: \.host) { item in
+                            Text("\(item.host) 走另一个出口：\(item.observation.ip) · 地区 \(item.observation.country)")
+                                .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                        }
+                    } else if !model.exit.observed.isEmpty {
+                        // 有域名没测到：已经测到的照样列出来，其中不符合目标地区的标出，急停的原因就在这里。
+                        Text("部分域名未测到").font(.system(size: 16, weight: .medium))
+                        ForEach(model.exit.observed, id: \.host) { item in
+                            Text("\(item.host)：\(item.observation.ip) · 地区 \(item.observation.country)")
+                                .font(.caption).textSelection(.enabled)
+                                .foregroundStyle(item.observation.country == model.state.settings.country ? Color.secondary : Color.orange)
+                        }
+                        Text("目标 \(model.state.settings.country)。没测到的域名只让门禁等待；已测到的出口不符合规则时仍会急停。")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("暂时无法确认").font(.system(size: 16, weight: .medium))
                         Text("网络超时不会关闭正在运行的 Claude。").font(.caption).foregroundStyle(.secondary)
@@ -251,6 +267,8 @@ struct LockgateView: View {
                     if let checked = model.lastChecked {
                         Text("最近检查 \(checked.formatted(date: .omitted, time: .standard))").font(.caption2).foregroundStyle(.secondary)
                     }
+                    Text("按访问 \(ExitInspector.referenceHosts.joined(separator: "、")) 时的出口判定，每个都要符合规则。")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -420,9 +438,14 @@ struct LockgateView: View {
                             draft.pinnedIP = observation.ip
                             draft.pinEnabled = true
                         }
-                    }.disabled(model.currentObservation == nil || Date().timeIntervalSince(model.currentObservation?.timestamp ?? .distantPast) > 25)
+                    }.disabled(model.currentObservation == nil || !model.divergentExits.isEmpty
+                               || Date().timeIntervalSince(model.currentObservation?.timestamp ?? .distantPast) > 25)
                 }
-                Text("留在未启用状态时，同地区 IP 变化只提醒。启用后地址必须一致，自动检测不会覆盖这里的设置。")
+                if !model.divergentExits.isEmpty {
+                    Text("各参考域名现在走的不是同一个出口，无法固定为一个 IP：启用后每个域名的出口都必须等于这里填的地址。")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                Text("留在未启用状态时，同地区 IP 变化只提醒。启用后每个参考域名的出口地址都必须一致，自动检测不会覆盖这里的设置。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             card("保护对象", icon: "app.badge.checkmark") {

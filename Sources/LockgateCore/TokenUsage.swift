@@ -483,17 +483,24 @@ public actor TokenUsageScanner {
 
     private let roots: [(agent: UsageAgent, directory: URL)]
     private let calendar: Calendar
+    /// 划分日期所用的时区，在创建时确定；应用运行期间系统时区变了，账本里的日期仍按它划分。
+    public nonisolated var timeZone: TimeZone { calendar.timeZone }
     private let cache: URL?
     private var loaded = false
     private var files: [String: FileState] = [:]
     private var ledger = UsageLedger()
 
     public static var defaultRoots: [(agent: UsageAgent, directory: URL)] {
+        #if os(macOS)
         let home = FileManager.default.homeDirectoryForCurrentUser
         return [(.claudeCode, home.appendingPathComponent(".claude/projects")),
                 (.claudeCode, home.appendingPathComponent(".config/claude/projects")),
                 (.codex, home.appendingPathComponent(".codex/sessions")),
                 (.codex, home.appendingPathComponent(".codex/archived_sessions"))]
+        #else
+        // 会话日志只存在于运行 agent 的 Mac 上；其他平台通过用量同步读取。
+        return []
+        #endif
     }
 
     /// 给了 `cache` 就把扫描进度存到该文件，下次启动接着读，不再重算历史。

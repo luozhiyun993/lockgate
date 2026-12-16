@@ -42,6 +42,26 @@ final class TokenUsageModel: ObservableObject {
         cache: StateStore.defaultDirectory.appendingPathComponent(TokenUsageScanner.cacheFileName))
     private var ledger = UsageLedger()
 
+    enum SyncStatus: Equatable {
+        case idle
+        case syncing
+        case synced(Date, uploaded: Int)
+        case failed(String)
+    }
+
+    /// 已保存的多设备同步设置。
+    @Published private(set) var sync = UsageSyncSettings.load(from: StateStore.defaultDirectory)
+    @Published private(set) var syncStatus: SyncStatus = .idle
+    /// 后台同步的间隔。只在开启同步后运行，窗口关着时也继续。
+    static let syncInterval: TimeInterval = 300
+    private var syncTask: Task<Void, Never>?
+    /// 每次重新开始同步加一；被取代的那一轮不再改动状态。
+    private var syncRun = 0
+
+    init() {
+        restartSync()
+    }
+
     func refresh() async {
         guard !loading else { return }
         loading = true
@@ -49,6 +69,71 @@ final class TokenUsageModel: ObservableObject {
         ledger = await scanner.refresh()
         updated = Date()
         summarize()
+    }
+
+    // MARK: 多设备同步
+
+    /// 保存同步设置并立即同步一次。设置不可用或无法保存时返回原因，此时不做任何更改。
+    func saveSync(_ settings: UsageSyncSettings) -> String? {
+        let settings = settings.trimmed
+        if let error = settings.validationError { return error }
+        do {
+            try settings.save(to: StateStore.defaultDirectory)
+        } catch {
+            return "无法保存同步设置：\(error.localizedDescription)"
+        }
+        sync = settings
+        restartSync()
+        return nil
+    }
+
+    /// 停掉正在进行的同步，按当前设置重新开始，并立即同步一次。「立即同步」和保存设置都走这里，
+    /// 所以任何时候只有一轮同步在进行，旧设置下的上传不会在保存之后继续。
+    func restartSync() {
+        syncTask?.cancel()
+        syncTask = nil
+        syncRun += 1
+        syncStatus = .idle
+        guard sync.enabled else { return }
+        let run = syncRun
+        syncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.syncOnce(run: run)
+                try? await Task.sleep(nanoseconds: UInt64(Self.syncInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    /// 读取日志里新增的用量，向服务端核对后上传缺少或不一致的日期。
+    private func syncOnce(run: Int) async {
+        guard run == syncRun, sync.enabled else { return }
+        let settings = sync
+        guard let server = settings.server else {
+            // 设置文件被手工改过，或地址不再符合要求。
+            syncStatus = .failed(settings.validationError ?? "同步设置不完整。")
+            return
+        }
+        syncStatus = .syncing
+        // 自己读一遍日志，不借用页面的结果：页面的读取在切走时会被中途取消，可能只读了一部分。
+        // 这里不重算界面上的汇总，页面没打开时不必刷新界面。
+        let ledger = await scanner.refresh()
+        guard run == syncRun, !Task.isCancelled else { return }
+        let directory = StateStore.defaultDirectory
+        let timeZone = scanner.timeZone
+        let days = await Task.detached {
+            ledger.syncDays(prices: PriceTable(directory: directory), includeProjects: settings.includeProjects,
+                            timeZone: timeZone)
+        }.value
+        guard run == syncRun, !Task.isCancelled else { return }
+        do {
+            let uploaded = try await UsageSyncClient(server: server).push(
+                device: settings.deviceID, name: settings.deviceName, days: days)
+            guard run == syncRun else { return }
+            syncStatus = .synced(Date(), uploaded: uploaded)
+        } catch {
+            guard run == syncRun, !Task.isCancelled else { return }
+            syncStatus = .failed(error.localizedDescription)
+        }
     }
 
     /// 丢弃本地缓存并从现存日志重新统计。
@@ -115,31 +200,6 @@ private extension UsageAgent {
     }
 }
 
-private func compact(_ tokens: Int) -> String {
-    let value = Double(tokens)
-    switch tokens {
-    case 1_000_000_000...: return String(format: "%.2fB", value / 1e9)
-    case 1_000_000...: return String(format: "%.1fM", value / 1e6)
-    case 10_000...: return String(format: "%.0fK", value / 1e3)
-    case 1_000...: return String(format: "%.1fK", value / 1e3)
-    default: return "\(tokens)"
-    }
-}
-
-private func dollars(_ cost: Double) -> String {
-    cost > 0 && cost < 0.01 ? "<$0.01" : String(format: "$%.2f", cost)
-}
-
-private func exact(_ tokens: Int) -> String { tokens.formatted(.number.grouping(.automatic)) }
-
-private func breakdown(_ counts: TokenCounts) -> String {
-    "输入 \(exact(counts.input)) · 输出 \(exact(counts.output)) · 缓存读取 \(exact(counts.cacheRead)) · 缓存写入 \(exact(counts.cacheWrite))"
-}
-
-private func percent(_ part: Double, of whole: Double) -> String {
-    whole > 0 ? String(format: "%.0f%%", part / whole * 100) : "0%"
-}
-
 struct TokenUsageView: View {
     private enum Breakdown: String, CaseIterable {
         case models = "模型"
@@ -165,6 +225,14 @@ struct TokenUsageView: View {
     @State private var tab: Breakdown = .models
     @State private var expanded = false
     @State private var confirmingClear = false
+    /// 同步设置的编辑稿；点「保存并同步」才生效。
+    @State private var syncDraft: UsageSyncSettings
+    @State private var syncError: String?
+
+    init(model: TokenUsageModel) {
+        self.model = model
+        _syncDraft = State(initialValue: model.sync)
+    }
 
     private var calendar: Calendar { Calendar.current }
     private var today: Date { calendar.startOfDay(for: Date()) }
@@ -209,6 +277,8 @@ struct TokenUsageView: View {
                     .onChange(of: tab) { _ in expanded = false }
                 list(entries(for: tab))
             }
+            section("多设备同步", detail: model.sync.enabled ? "已开启" : "未开启")
+            syncPanel
             footer
         }
         .task {
@@ -227,14 +297,14 @@ struct TokenUsageView: View {
         return VStack(alignment: .leading, spacing: 4) {
             Text(usesCost ? "按 API 价估算的费用 · \(model.range.rawValue)" : "Token 用量 · \(model.range.rawValue)")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
-            Text(usesCost ? dollars(summary.cost) + (summary.unpriced > 0 ? "+" : "") : compact(summary.total.total))
+            Text(usesCost ? UsageFormat.dollars(summary.cost) + (summary.unpriced > 0 ? "+" : "") : UsageFormat.compact(summary.total.total))
                 .font(.system(size: 44, weight: .bold, design: .rounded)).monospacedDigit()
-                .help(usesCost ? (summary.unpriced > 0 ? "另有 \(exact(summary.unpriced)) token 价格未知，未计入" : "按公开 API 标准价估算")
-                               : "\(exact(summary.total.total)) token")
-            Text(usesCost ? "\(compact(summary.total.total)) token · \(summary.sessions) 个会话"
-                          : "估算 \(dollars(summary.cost)) · \(summary.sessions) 个会话")
+                .help(usesCost ? (summary.unpriced > 0 ? "另有 \(UsageFormat.exact(summary.unpriced)) token 价格未知，未计入" : "按公开 API 标准价估算")
+                               : "\(UsageFormat.exact(summary.total.total)) token")
+            Text(usesCost ? "\(UsageFormat.compact(summary.total.total)) token · \(summary.sessions) 个会话"
+                          : "估算 \(UsageFormat.dollars(summary.cost)) · \(summary.sessions) 个会话")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
-            Text(breakdown(summary.total)).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
+            Text(UsageFormat.breakdown(summary.total)).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
         }.padding(.horizontal, 4)
     }
 
@@ -255,7 +325,7 @@ struct TokenUsageView: View {
     }
 
     private func label(_ amount: Double) -> String {
-        usesCost ? (amount >= 10 || amount == 0 ? String(format: "$%.0f", amount) : dollars(amount)) : compact(Int(amount))
+        usesCost ? (amount >= 10 || amount == 0 ? String(format: "$%.0f", amount) : UsageFormat.dollars(amount)) : UsageFormat.compact(Int(amount))
     }
 
     private var trend: some View {
@@ -362,8 +432,8 @@ struct TokenUsageView: View {
                         Circle().fill(row.agent.color).frame(width: 7, height: 7)
                         Text(row.agent.displayName).font(.system(size: 12))
                     }
-                    Text(dollars(row.day?.cost ?? 0)).font(.system(size: 12, weight: .semibold))
-                    Text(compact(row.day?.tokens ?? 0)).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(UsageFormat.dollars(row.day?.cost ?? 0)).font(.system(size: 12, weight: .semibold))
+                    Text(UsageFormat.compact(row.day?.tokens ?? 0)).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
         }
@@ -436,7 +506,7 @@ struct TokenUsageView: View {
                     }
                     .help(future ? date.formatted(date: .abbreviated, time: .omitted)
                           : unrecorded ? "\(date.formatted(date: .abbreviated, time: .omitted)) · 无记录"
-                          : "\(date.formatted(date: .abbreviated, time: .omitted))\n估算 \(dollars(totals[date]?.cost ?? 0)) · \(exact(totals[date]?.tokens ?? 0)) token")
+                          : "\(date.formatted(date: .abbreviated, time: .omitted))\n估算 \(UsageFormat.dollars(totals[date]?.cost ?? 0)) · \(UsageFormat.exact(totals[date]?.tokens ?? 0)) token")
                 }
             }
             HStack(spacing: 4) {
@@ -476,9 +546,9 @@ struct TokenUsageView: View {
                     .disabled(next == nil).help("后一天")
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(dollars(detail.cost) + (detail.unpriced > 0 ? "+" : ""))
+                Text(UsageFormat.dollars(detail.cost) + (detail.unpriced > 0 ? "+" : ""))
                     .font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
-                Text("估算费用 · \(compact(detail.total.total)) token · \(detail.sessions) 个会话")
+                Text("估算费用 · \(UsageFormat.compact(detail.total.total)) token · \(detail.sessions) 个会话")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if detail.total.total == 0 {
@@ -492,8 +562,8 @@ struct TokenUsageView: View {
                                 Circle().fill(row.agent.color).frame(width: 8, height: 8)
                                 Text(row.name).font(.system(size: 13, weight: .semibold))
                                 Spacer()
-                                Text(dollars(row.cost) + (row.unpriced > 0 ? "+" : "")).font(.system(size: 13, weight: .semibold))
-                                Text("\(compact(row.counts.total)) token").font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text(UsageFormat.dollars(row.cost) + (row.unpriced > 0 ? "+" : "")).font(.system(size: 13, weight: .semibold))
+                                Text("\(UsageFormat.compact(row.counts.total)) token").font(.system(size: 11)).foregroundStyle(.secondary)
                             }.monospacedDigit()
                             // 四类 token 的构成，段间留 2pt 间隙。
                             GeometryReader { proxy in
@@ -505,7 +575,7 @@ struct TokenUsageView: View {
                                             .frame(width: max(2, usable * CGFloat(kind.value(row.counts)) / CGFloat(max(row.counts.total, 1))))
                                     }
                                 }
-                            }.frame(height: 7).help(breakdown(row.counts))
+                            }.frame(height: 7).help(UsageFormat.breakdown(row.counts))
                         }
                     }
                     HStack(spacing: 10) {
@@ -525,8 +595,8 @@ struct TokenUsageView: View {
                             Circle().fill(row.agent.color).frame(width: 6, height: 6)
                             Text(row.name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Text(row.unpriced == row.counts.total ? "价格未知" : dollars(row.cost)).font(.system(size: 12, weight: .medium))
-                            Text(compact(row.counts.total)).font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text(row.unpriced == row.counts.total ? "价格未知" : UsageFormat.dollars(row.cost)).font(.system(size: 12, weight: .medium))
+                            Text(UsageFormat.compact(row.counts.total)).font(.system(size: 11)).foregroundStyle(.secondary)
                                 .frame(width: 48, alignment: .trailing)
                         }.monospacedDigit()
                     }
@@ -539,8 +609,8 @@ struct TokenUsageView: View {
                             Text(row.name.isEmpty ? "未记录目录" : (row.name as NSString).lastPathComponent)
                                 .font(.system(size: 12)).lineLimit(1).truncationMode(.middle).help(row.name)
                             Spacer()
-                            Text(row.unpriced == row.counts.total ? "价格未知" : dollars(row.cost)).font(.system(size: 12, weight: .medium))
-                            Text(compact(row.counts.total)).font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text(row.unpriced == row.counts.total ? "价格未知" : UsageFormat.dollars(row.cost)).font(.system(size: 12, weight: .medium))
+                            Text(UsageFormat.compact(row.counts.total)).font(.system(size: 11)).foregroundStyle(.secondary)
                                 .frame(width: 48, alignment: .trailing)
                         }.monospacedDigit()
                     }
@@ -558,7 +628,7 @@ struct TokenUsageView: View {
         return list(UsageAgent.allCases.map { agent in
             let row = summary.agents.first { $0.agent == agent }
             return Entry(id: agent.rawValue, title: agent.displayName,
-                         subtitle: "\(row?.sessions ?? 0) 个会话 · \(breakdown(row?.counts ?? TokenCounts()))",
+                         subtitle: "\(row?.sessions ?? 0) 个会话 · \(UsageFormat.breakdown(row?.counts ?? TokenCounts()))",
                          color: agent.color, cost: row?.cost ?? 0, tokens: row?.counts.total ?? 0,
                          unpriced: row?.unpriced ?? 0, help: "")
         }, limit: nil)
@@ -574,7 +644,7 @@ struct TokenUsageView: View {
         func entry(_ row: UsageRow, title: String, subtitle: String) -> Entry {
             Entry(id: row.id, title: title, subtitle: subtitle, color: row.agent.color, cost: row.cost,
                   tokens: row.counts.total, unpriced: row.unpriced,
-                  help: "\(row.sessions) 个会话\n\(breakdown(row.counts))")
+                  help: "\(row.sessions) 个会话\n\(UsageFormat.breakdown(row.counts))")
         }
         switch tab {
         case .models:
@@ -599,7 +669,7 @@ struct TokenUsageView: View {
                 entry.cost += day.cost
                 entry.tokens += day.tokens
                 entry.subtitle += (entry.subtitle.isEmpty ? "" : " · ")
-                    + "\(day.agent.displayName) \(usesCost ? dollars(day.cost) : compact(day.tokens))"
+                    + "\(day.agent.displayName) \(usesCost ? UsageFormat.dollars(day.cost) : UsageFormat.compact(day.tokens))"
                 days[day.day] = entry
             }
             return days.sorted { $0.key > $1.key }.map(\.value)
@@ -616,7 +686,7 @@ struct TokenUsageView: View {
             }
             ForEach(shown) { entry in
                 let unknown = entry.tokens > 0 && entry.unpriced == entry.tokens
-                let spend = unknown ? "价格未知" : dollars(entry.cost) + (entry.unpriced > 0 ? "+" : "")
+                let spend = unknown ? "价格未知" : UsageFormat.dollars(entry.cost) + (entry.unpriced > 0 ? "+" : "")
                 HStack(alignment: .center, spacing: 12) {
                     Circle().fill(entry.color ?? Color.clear).frame(width: 8, height: 8)
                     VStack(alignment: .leading, spacing: 3) {
@@ -628,10 +698,10 @@ struct TokenUsageView: View {
                     }
                     Spacer(minLength: 16)
                     VStack(alignment: .trailing, spacing: 3) {
-                        Text(usesCost ? spend : compact(entry.tokens))
+                        Text(usesCost ? spend : UsageFormat.compact(entry.tokens))
                             .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
-                        Text(usesCost ? "\(percent(entry.cost, of: wholeCost)) · \(compact(entry.tokens)) token"
-                                      : "\(percent(Double(entry.tokens), of: wholeTokens)) · \(spend)")
+                        Text(usesCost ? "\(UsageFormat.percent(entry.cost, of: wholeCost)) · \(UsageFormat.compact(entry.tokens)) token"
+                                      : "\(UsageFormat.percent(Double(entry.tokens), of: wholeTokens)) · \(spend)")
                             .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
@@ -649,6 +719,60 @@ struct TokenUsageView: View {
                     }.padding(.vertical, 10).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(Color.accentColor).font(.system(size: 13))
             }
+        }
+    }
+
+    // MARK: 多设备同步
+
+    private var syncStatusText: String {
+        switch model.syncStatus {
+        case .idle: return model.sync.enabled ? "等待同步…" : ""
+        case .syncing: return "正在同步…"
+        case .synced(let time, let uploaded):
+            return "已同步于 \(time.formatted(date: .omitted, time: .standard))"
+                + (uploaded > 0 ? " · 上传了 \(uploaded) 天的用量" : " · 没有新的变化")
+        case .failed(let reason): return "同步失败：\(reason)"
+        }
+    }
+
+    private var syncPanel: some View {
+        let failed: Bool = { if case .failed = model.syncStatus { return true } else { return false } }()
+        return panel {
+            Toggle("把本机用量同步到我的服务端", isOn: $syncDraft.enabled)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("服务器地址").gridColumnAlignment(.leading)
+                    TextField("https://usage.example.com", text: $syncDraft.address).textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("访问令牌")
+                    SecureField("启动服务端时设置的令牌", text: $syncDraft.token).textFieldStyle(.roundedBorder)
+                }
+                GridRow {
+                    Text("本机名称")
+                    TextField("显示在其他设备上的名称", text: $syncDraft.deviceName).textFieldStyle(.roundedBorder)
+                }
+            }.font(.system(size: 13)).disabled(!syncDraft.enabled)
+            Toggle("同时上传项目目录名（只含目录名，不含完整路径）", isOn: $syncDraft.includeProjects)
+                .disabled(!syncDraft.enabled)
+            HStack(spacing: 10) {
+                Button("保存并同步") { syncError = model.saveSync(syncDraft) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(syncDraft.trimmed == model.sync)
+                Button { model.restartSync() } label: {
+                    Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(!model.sync.enabled || model.syncStatus == .syncing)
+                .help("立刻向服务端核对全部日期，补传缺少或不一致的部分")
+                if model.syncStatus == .syncing { ProgressView().controlSize(.small) }
+                Text(syncError ?? syncStatusText).font(.caption)
+                    .foregroundStyle(syncError != nil || failed ? Color.orange : Color.secondary)
+                    .lineLimit(2).textSelection(.enabled)
+                Spacer()
+            }
+            Text("开启后约每 \(Int(TokenUsageModel.syncInterval / 60)) 分钟把按天汇总的用量（日期、agent、模型、子代理类型、四类 token 数和估算费用）上传到你自己部署的服务端，"
+                 + "窗口关着时也继续；不上传对话内容、会话标识和完整路径。本机名称会显示在其他设备上，默认是电脑名称，可以改成不含姓名的写法。多台 Mac 填同一个服务端后，可在 Lockgate iOS 版里合并查看。服务端的部署方法见 docs/usage-sync.md。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -680,7 +804,7 @@ struct TokenUsageView: View {
                 }
             }
             Text("估算费用按公开 API 标准价由本机记录的 token 用量折算，不是订阅账单，也不含长上下文加价；带「+」表示还有价格未知的模型未计入。")
-            Text("用量只来自本机 ~/.claude 与 ~/.codex 的会话日志：只读解析，不请求任何官方接口、不读取对话内容；只有点击「更新价格表」时才联网。"
+            Text("用量只来自本机 ~/.claude 与 ~/.codex 的会话日志：只读解析，不请求任何官方接口、不读取对话内容；只有点击「更新价格表」或开启「多设备同步」时才联网。"
                  + (model.allDays.first.map { "本机记录始于 \($0.day.formatted(date: .abbreviated, time: .omitted))，" } ?? "")
                  + "日期按 \(calendar.timeZone.identifier) 划分。")
         }

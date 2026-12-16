@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 public struct NetworkFilterPreferences: Codable, Equatable {
@@ -124,3 +125,4 @@ public struct FilterAcknowledgement: Codable {
         self.droppedFlows = droppedFlows
     }
 }
+#endif

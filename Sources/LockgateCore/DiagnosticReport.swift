@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// 把诊断摘要与事件记录拼成便于转发的纯文本。只做格式化与脱敏，不读取任何系统状态。
@@ -54,3 +55,4 @@ public enum DiagnosticReport {
         return text.replacingOccurrences(of: home, with: "~")
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Network
 import SystemConfiguration
@@ -251,3 +252,4 @@ public enum LocalInspector {
         return status == .success ? outcome.get() : .unavailable
     }
 }
+#endif
