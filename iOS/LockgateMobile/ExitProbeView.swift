@@ -15,18 +15,20 @@ struct ExitProbeView: View {
             List {
                 Section {
                     currentExit
+                    ruleVerdict
                 } header: {
                     Text("当前出口")
                 } footer: {
-                    Text("访问 \(ExitInspector.referenceHost) 时的出口"
-                         + (model.checkedAt.map { " · 最近检测 \($0.formatted(date: .omitted, time: .standard))" } ?? ""))
+                    Text("显示访问 \(ExitInspector.referenceHost) 时的出口；规则按访问 \(ExitInspector.referenceHosts.joined(separator: "、")) 时的出口逐个判定，与 Mac 版一致。"
+                         + (model.checkedAt.map { "最近检测 \($0.formatted(date: .omitted, time: .standard))。" } ?? ""))
                 }
 
                 Section {
                     ForEach(model.domains, id: \.self) { domain in
                         DomainRow(domain: domain, result: model.results[domain],
                                   probing: model.probing || model.checking.contains(domain),
-                                  current: model.currentObservation, target: settings.validTargetCountry)
+                                  current: model.currentObservation, target: settings.validTargetCountry,
+                                  pinned: settings.validPinnedIP)
                     }
                     .onDelete { model.remove(at: $0) }
                     .onMove { model.move(from: $0, to: $1) }
@@ -75,6 +77,61 @@ struct ExitProbeView: View {
         }
     }
 
+    /// 是否符合出口规则（目标地区、指定出口 IP）。没有设置规则或还没有结果时不显示。
+    @ViewBuilder
+    private var ruleVerdict: some View {
+        if let error = settings.ruleError {
+            // 规则写了一半或写错时不给结论，与 Mac 版一致：按残缺的规则显示「符合」会让人误以为出口没问题。
+            Label("出口规则没有填对，无法判定是否符合：\(error)", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline).foregroundStyle(.orange)
+        } else if let verdict = model.verdict(country: settings.validTargetCountry, pinnedIP: settings.validPinnedIP) {
+            // 结论只代表检测那一刻。页面一直开着时每隔一会儿重算一次过了多久，超过一分钟就不再用绿色或红色显示。
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                let age = model.checkedAt.map { context.date.timeIntervalSince($0) } ?? 0
+                if age > 60 {
+                    Label("\(Int(age / 60)) 分钟前检测时\(summary(verdict))。下拉重新检测。", systemImage: "clock")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    switch verdict {
+                    case .pass:
+                        Label("符合出口规则", systemImage: "checkmark.seal.fill")
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.green)
+                    case .violation(let reason):
+                        Label("不符合出口规则：\(reason)", systemImage: "xmark.octagon.fill")
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.red)
+                    case .incomplete:
+                        Label("有参考域名没测到，暂时无法确认是否符合出口规则。", systemImage: "questionmark.circle.fill")
+                            .font(.subheadline).foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+    }
+
+    private func summary(_ verdict: ExitRule.Verdict) -> String {
+        switch verdict {
+        case .pass: return "符合出口规则"
+        case .violation: return "不符合出口规则"
+        case .incomplete: return "有参考域名没测到"
+        }
+    }
+
+    /// 参考域名里走了别的出口、或没测到的，逐个列出。
+    @ViewBuilder
+    private var referenceNotes: some View {
+        ForEach(model.divergentExits, id: \.host) { item in
+            // 一个走 IPv4、一个走 IPv6 时，地址不同不代表出口不同。
+            let mixed = model.currentObservation.map { $0.ip.contains(":") != item.observation.ip.contains(":") } ?? false
+            Text(mixed
+                 ? "\(item.host) 的出口是 \(item.observation.ip) · 地区 \(item.observation.country)（IPv4 / IPv6 不同，无法判断是不是同一个出口）"
+                 : "\(item.host) 走另一个出口：\(item.observation.ip) · 地区 \(item.observation.country)")
+                .font(.footnote).foregroundStyle(.orange).textSelection(.enabled)
+        }
+        ForEach(model.unobservedReferences, id: \.self) { host in
+            Text("\(host) 没测到").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
     @ViewBuilder
     private var currentExit: some View {
         switch model.current?.outcome {
@@ -93,12 +150,36 @@ struct ExitProbeView: View {
                     if let latency = model.current?.latency { LatencyText(latency: latency) }
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
+                if let pinned = settings.validPinnedIP {
+                    let same = IPAddress.normalized(observation.ip) == pinned
+                    HStack(spacing: 8) {
+                        Text("指定出口 \(pinned)").font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                        Badge(text: same ? "一致" : "不一致", color: same ? .green : .red)
+                    }
+                }
+                referenceNotes
             }
             .padding(.vertical, 4)
-        case .reachable:
-            Label("出口服务没有返回有效的 IP 和地区。", systemImage: "questionmark.circle").foregroundStyle(.orange)
-        case .unreachable, .invalidDomain:
-            Label("网络不通或检测超时。", systemImage: "wifi.exclamationmark").foregroundStyle(.orange)
+        case .reachable, .unreachable, .invalidDomain:
+            if model.observedReferences.isEmpty {
+                if case .reachable = model.current?.outcome {
+                    Label("出口服务没有返回有效的 IP 和地区。", systemImage: "questionmark.circle").foregroundStyle(.orange)
+                } else {
+                    Label("网络不通或检测超时。", systemImage: "wifi.exclamationmark").foregroundStyle(.orange)
+                }
+            } else {
+                // 第一个参考域名没测到、别的测到了：照样列出来，不符合规则的原因就在这里。
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("部分域名未测到").font(.headline)
+                    ForEach(model.observedReferences, id: \.host) { item in
+                        Text("\(item.host)：\(item.observation.ip) · \(flag(item.observation.country)) \(item.observation.country)")
+                            .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    referenceNotes
+                }
+                .padding(.vertical, 4)
+            }
         case nil:
             HStack(spacing: 10) {
                 if model.probing { ProgressView() }
@@ -114,6 +195,8 @@ private struct DomainRow: View {
     let probing: Bool
     let current: ExitObservation?
     let target: String?
+    /// 已启用的指定出口 IP；有值时每个域名的出口与它比较，而不是与当前出口比较。
+    let pinned: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -129,7 +212,10 @@ private struct DomainRow: View {
                         .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
                     Text("\(flag(observation.country)) \(observation.country)").font(.footnote)
                         .foregroundStyle(target != nil && observation.country != target ? Color.red : Color.secondary)
-                    if let current {
+                    if let pinned {
+                        let same = IPAddress.normalized(observation.ip) == pinned
+                        Badge(text: same ? "与指定出口一致" : "与指定出口不一致", color: same ? .green : .red)
+                    } else if let current {
                         if current.ip.contains(":") != observation.ip.contains(":") {
                             // 一个走 IPv4、一个走 IPv6 时，地址不同不代表出口不同。
                             Badge(text: "IPv4 / IPv6 不同，无法比较", color: .gray)

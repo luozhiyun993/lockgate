@@ -289,6 +289,46 @@ final class UsageSyncTests: XCTestCase {
         XCTAssertNil(rows[1].cost)
     }
 
+    // MARK: 出口规则（macOS 与 iOS 共用）
+
+    func testExitRuleVerdictMatchesTheGateAcrossReferenceHosts() {
+        let hosts = ["api.anthropic.com", "claude.ai"]
+        let tokyo = ExitObservation(ip: "8.8.8.8", country: "JP")
+        let other = ExitObservation(ip: "9.9.9.9", country: "JP")
+        let abroad = ExitObservation(ip: "9.9.9.9", country: "HK")
+        func verdict(_ observed: [(host: String, observation: ExitObservation)], country: String? = "JP",
+                     pin: String? = nil) -> ExitRule.Verdict {
+            ExitRule.verdict(hosts: hosts, observed: observed, country: country, pinnedIP: pin)
+        }
+        XCTAssertEqual(verdict([(hosts[0], tokyo), (hosts[1], tokyo)]), .pass)
+        // 同地区不同节点：不指定 IP 时通过，指定后不符，并写明是哪个域名。
+        XCTAssertEqual(verdict([(hosts[0], tokyo), (hosts[1], other)]), .pass)
+        XCTAssertEqual(verdict([(hosts[0], tokyo), (hosts[1], other)], pin: "8.8.8.8"),
+                       .violation("访问 claude.ai 的出口 IP 与手动指定的地址不一致。"))
+        XCTAssertEqual(verdict([(hosts[0], tokyo), (hosts[1], tokyo)], pin: " 8.8.8.8 "), .pass)
+        // 地区不符；所有域名走同一个出口时不点名。
+        XCTAssertEqual(verdict([(hosts[0], tokyo), (hosts[1], abroad)]), .violation("访问 claude.ai 的出口地区为 HK，目标地区为 JP。"))
+        XCTAssertEqual(verdict([(hosts[0], abroad), (hosts[1], abroad)]), .violation("出口地区为 HK，目标地区为 JP。"))
+        // 有域名没测到：已测到的符合时不算通过，不符时照样是不符合。
+        XCTAssertEqual(verdict([(hosts[0], tokyo)]), .incomplete)
+        XCTAssertEqual(verdict([(hosts[1], abroad)]), .violation("访问 claude.ai 的出口地区为 HK，目标地区为 JP。"))
+        XCTAssertEqual(verdict([]), .incomplete)
+        // 不比较地区、只指定 IP。
+        XCTAssertEqual(verdict([(hosts[0], abroad), (hosts[1], abroad)], country: nil, pin: "9.9.9.9"), .pass)
+        // IPv6 写法不同但是同一个地址。
+        let v6 = ExitObservation(ip: "2606:4700:0:0:0:0:0:1111", country: "JP")
+        XCTAssertEqual(verdict([(hosts[0], v6), (hosts[1], v6)], pin: "2606:4700::1111"), .pass)
+    }
+
+    func testPinnedExitMustBeAPublicAddress() {
+        XCTAssertNil(ExitRule.pinError("8.8.8.8"))
+        XCTAssertNil(ExitRule.pinError("2606:4700::1111"))
+        XCTAssertEqual(ExitRule.pinError(""), "请输入有效的公网 IPv4 或 IPv6 地址，不包含端口。")
+        XCTAssertEqual(ExitRule.pinError("8.8.8.8:443"), "请输入有效的公网 IPv4 或 IPv6 地址，不包含端口。")
+        XCTAssertEqual(ExitRule.pinError("192.168.1.2"), "指定出口应为公网地址，不能使用本机、局域网或 Fake-IP 地址。")
+        XCTAssertEqual(ExitRule.pinError("198.18.0.1"), "指定出口应为公网地址，不能使用本机、局域网或 Fake-IP 地址。")
+    }
+
     // MARK: 服务器地址
 
     func testServerAddressValidation() {

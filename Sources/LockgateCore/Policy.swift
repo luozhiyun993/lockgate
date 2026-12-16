@@ -43,12 +43,7 @@ public struct LockgateSettings: Codable, Equatable {
         if country.count != 2 || !country.utf8.allSatisfy({ (65...90).contains($0) }) {
             return "目标地区需要填写两位大写国家代码，例如 JP。"
         }
-        if pinEnabled && IPAddress.normalized(pinnedIP) == nil {
-            return "请输入有效的公网 IPv4 或 IPv6 地址，不包含端口。"
-        }
-        if pinEnabled && !IPAddress.isPublic(pinnedIP) {
-            return "指定出口应为公网地址，不能使用本机、局域网或 Fake-IP 地址。"
-        }
+        if pinEnabled, let error = ExitRule.pinError(pinnedIP) { return error }
         if !protectDesktop && !protectCLI { return "至少选择一个保护对象。" }
         for path in [desktopApplicationPath, cliExecutablePath] where !path.isEmpty {
             if !(path.hasPrefix("/") || path.hasPrefix("~/")) || path.contains("\0") || path.contains("\n") {
@@ -186,21 +181,17 @@ public enum LockgatePolicy {
         if let error = settings.validationError { return .wait(error) }
         if case .unsafe(let reason) = local { return .trip(reason) }
         let observed = exits.observed
-        // 所有域名都测到、而且走同一个出口时，原因沿用原来的写法；出口不同或有域名没测到时写明是哪个域名，
-        // 方便对照代理的分流规则，也不会把「这个域名不符」读成「整体出口不符」。
-        let uniform = observed.count == exits.checks.count && Set(observed.map(\.observation.ip)).count <= 1
+        let ips = observed.map(\.observation.ip)
         for (host, observation) in observed {
             guard now.timeIntervalSince(observation.timestamp) >= -5,
                   now.timeIntervalSince(observation.timestamp) <= 25 else {
                 return .wait("出口信息已过期，等待重新检测。")
             }
-            let subject = uniform || host.isEmpty ? "出口" : "访问 \(host) 的出口"
-            if settings.pinEnabled,
-               IPAddress.normalized(settings.pinnedIP) != IPAddress.normalized(observation.ip) {
-                return .trip("\(subject) IP 与手动指定的地址不一致。")
-            }
-            if observation.country != settings.country {
-                return .trip("\(subject)地区为 \(observation.country)，目标地区为 \(settings.country)。")
+            // 出口本身的规则与 iOS 版共用。
+            let subject = ExitRule.subject(host: host, observedIPs: ips, expected: exits.checks.count)
+            if let reason = ExitRule.violation(of: observation, subject: subject, country: settings.country,
+                                               pinnedIP: settings.pinEnabled ? settings.pinnedIP : nil) {
+                return .trip(reason)
             }
         }
         if case .unknown(let reason) = local { return .wait(reason) }

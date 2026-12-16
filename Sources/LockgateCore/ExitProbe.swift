@@ -37,6 +37,58 @@ public enum IPAddress {
     }
 }
 
+/// 出口规则里只看出口本身的部分：指定出口 IP 与目标地区。macOS 的门禁和 iOS 的出口检测共用，两边的判断和措辞因此一致。
+public enum ExitRule {
+    /// 指定的出口 IP 写法不对时返回原因。
+    public static func pinError(_ value: String) -> String? {
+        if IPAddress.normalized(value) == nil { return "请输入有效的公网 IPv4 或 IPv6 地址，不包含端口。" }
+        if !IPAddress.isPublic(value) { return "指定出口应为公网地址，不能使用本机、局域网或 Fake-IP 地址。" }
+        return nil
+    }
+
+    /// 原因里怎么称呼这个出口：所有参考域名都测到、而且走同一个出口时写「出口」；
+    /// 出口不同或有域名没测到时写明是哪个域名，方便对照代理的分流规则，也不会把「这个域名不符」读成「整体出口不符」。
+    public static func subject(host: String, observedIPs: [String], expected: Int) -> String {
+        let uniform = observedIPs.count == expected && Set(observedIPs).count <= 1
+        return uniform || host.isEmpty ? "出口" : "访问 \(host) 的出口"
+    }
+
+    public enum Verdict: Equatable, Sendable {
+        /// 每个参考域名都测到了，出口都符合规则。
+        case pass
+        /// 有出口确认不符合规则；附原因。
+        case violation(String)
+        /// 有参考域名没测到，已测到的都符合规则：不能算通过。
+        case incomplete
+    }
+
+    /// 按各参考域名的出口逐个判定，规则与 macOS 的门禁一致：任何一个确认不符就是不符合，
+    /// 即使别的域名没测到；全部测到且都符合才算通过。`observed` 按 `hosts` 的顺序给出已测到的出口。
+    public static func verdict(hosts: [String], observed: [(host: String, observation: ExitObservation)],
+                               country: String?, pinnedIP: String?) -> Verdict {
+        let ips = observed.map(\.observation.ip)
+        for (host, observation) in observed {
+            let name = subject(host: host, observedIPs: ips, expected: hosts.count)
+            if let reason = violation(of: observation, subject: name, country: country, pinnedIP: pinnedIP) {
+                return .violation(reason)
+            }
+        }
+        return observed.count == hosts.count && !hosts.isEmpty ? .pass : .incomplete
+    }
+
+    /// 这个出口不符合规则时返回原因。`pinnedIP` 为 nil 表示没有指定出口 IP，`country` 为 nil 表示不比较地区。
+    public static func violation(of observation: ExitObservation, subject: String = "出口",
+                                 country: String?, pinnedIP: String?) -> String? {
+        if let pinnedIP, IPAddress.normalized(pinnedIP) != IPAddress.normalized(observation.ip) {
+            return "\(subject) IP 与手动指定的地址不一致。"
+        }
+        if let country, observation.country != country {
+            return "\(subject)地区为 \(observation.country)，目标地区为 \(country)。"
+        }
+        return nil
+    }
+}
+
 public struct ExitObservation: Equatable, Sendable {
     public let ip: String
     public let country: String

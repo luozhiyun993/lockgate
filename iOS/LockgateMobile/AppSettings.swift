@@ -2,11 +2,13 @@ import Foundation
 import LockgateCore
 import Security
 
-/// 应用设置。服务端地址和目标地区存在 UserDefaults，访问令牌存在钥匙串。
+/// 应用设置。服务端地址和出口规则存在 UserDefaults，访问令牌存在钥匙串。
 @MainActor
 final class AppSettings: ObservableObject {
     private static let addressKey = "usageServerAddress"
     private static let countryKey = "targetCountry"
+    private static let pinEnabledKey = "pinEnabled"
+    private static let pinnedIPKey = "pinnedIP"
     private static let tokenAccount = "usage-server-token"
 
     @Published private(set) var serverAddress: String
@@ -15,10 +17,19 @@ final class AppSettings: ObservableObject {
     @Published var targetCountry: String {
         didSet { UserDefaults.standard.set(targetCountry, forKey: Self.countryKey) }
     }
+    /// 是否要求出口 IP 与指定的地址严格一致，与 Mac 版的「指定出口 IP」相同。
+    @Published var pinEnabled: Bool {
+        didSet { UserDefaults.standard.set(pinEnabled, forKey: Self.pinEnabledKey) }
+    }
+    @Published var pinnedIP: String {
+        didSet { UserDefaults.standard.set(pinnedIP, forKey: Self.pinnedIPKey) }
+    }
 
     init() {
         serverAddress = UserDefaults.standard.string(forKey: Self.addressKey) ?? ""
         targetCountry = UserDefaults.standard.string(forKey: Self.countryKey) ?? ""
+        pinEnabled = UserDefaults.standard.bool(forKey: Self.pinEnabledKey)
+        pinnedIP = UserDefaults.standard.string(forKey: Self.pinnedIPKey) ?? ""
         token = Keychain.read(account: Self.tokenAccount) ?? ""
         #if DEBUG
         // 调试构建可以用启动参数直接保存服务端（`-debugServerAddress … -debugUsageToken …`），
@@ -51,6 +62,18 @@ final class AppSettings: ObservableObject {
         serverAddress = ""
         token = ""
     }
+
+    /// 出口规则写了一半或写错时的原因。有值时不判定是否符合规则：按一条残缺的规则给出「符合」会让人误以为出口没问题。
+    var ruleError: String? {
+        if !targetCountry.isEmpty, validTargetCountry == nil { return "目标地区需要填写两位大写国家代码，例如 JP。" }
+        return pinError
+    }
+
+    /// 启用了指定出口 IP 但地址写法不对时的原因。
+    var pinError: String? { pinEnabled ? ExitRule.pinError(pinnedIP) : nil }
+
+    /// 启用且写法正确时的指定出口 IP；否则为 nil，表示不按 IP 判定。
+    var validPinnedIP: String? { pinEnabled && pinError == nil ? IPAddress.normalized(pinnedIP) : nil }
 
     /// 目标地区写法正确（两位大写字母）时返回它，否则返回 nil。
     var validTargetCountry: String? {

@@ -84,6 +84,44 @@ final class LockgatePolicyTests: XCTestCase {
                        .wait("等待出口检测。"))
     }
 
+    /// iOS 版用 `ExitRule.verdict` 判定，Mac 的门禁用 `LockgatePolicy.evaluate`：同样的出口必须得出同样的结论和原因。
+    func testSharedExitVerdictAgreesWithTheGate() {
+        let hosts = ["api.anthropic.com", "claude.ai"]
+        let cases: [(name: String, first: (String, String)?, second: (String, String)?, pin: String?)] = [
+            ("全部符合", ("8.8.8.8", "JP"), ("8.8.8.8", "JP"), nil),
+            ("同地区不同节点", ("8.8.8.8", "JP"), ("9.9.9.9", "JP"), nil),
+            ("同地区不同节点且指定了 IP", ("8.8.8.8", "JP"), ("9.9.9.9", "JP"), "8.8.8.8"),
+            ("第二个域名地区不符", ("8.8.8.8", "JP"), ("9.9.9.9", "HK"), nil),
+            ("整体地区不符", ("8.8.8.8", "US"), ("8.8.8.8", "US"), nil),
+            ("IP 和地区都不符时先报 IP", ("9.9.9.9", "US"), ("9.9.9.9", "US"), "8.8.8.8"),
+            ("IP 一致但地区不符", ("8.8.8.8", "US"), ("8.8.8.8", "US"), "8.8.8.8"),
+            ("指定的是 IPv4、出口是 IPv6", ("2606:4700::1111", "JP"), ("2606:4700::1111", "JP"), "8.8.8.8"),
+            ("一个没测到、另一个符合", ("8.8.8.8", "JP"), nil, nil),
+            ("一个没测到、另一个地区不符", nil, ("9.9.9.9", "CN"), nil),
+            ("一个没测到、另一个 IP 不符", nil, ("9.9.9.9", "JP"), "8.8.8.8"),
+            ("都没测到", nil, nil, nil),
+        ]
+        for item in cases {
+            var settings = LockgateSettings()
+            if let pin = item.pin {
+                settings.pinEnabled = true
+                settings.pinnedIP = pin
+            }
+            let found = [item.first, item.second]
+            let status = ExitStatus(checks: zip(hosts, found).map { host, exit in
+                ExitCheck(host: host, health: exit.map { self.exit($0.0, $0.1) } ?? .unknown("访问 \(host) 时网络不通或出口检测超时；继续检测，不急停。"))
+            })
+            let gate = LockgatePolicy.evaluate(settings: settings, local: healthy, exits: status, now: now)
+            let verdict = ExitRule.verdict(hosts: hosts, observed: status.observed.map { (host: $0.host, observation: $0.observation) },
+                                           country: settings.country, pinnedIP: item.pin)
+            switch (gate, verdict) {
+            case (.allow, .pass), (.wait, .incomplete): break
+            case (.trip(let reason), .violation(let same)): XCTAssertEqual(reason, same, item.name)
+            default: XCTFail("\(item.name)：门禁是 \(gate)，共用判定是 \(verdict)")
+            }
+        }
+    }
+
     func testStaleObservationOnAnyReferenceHostCannotLaunchOrTrip() {
         let settings = LockgateSettings()
         let old = ExitHealth.known(ExitObservation(ip: "9.9.9.9", country: "US", timestamp: now.addingTimeInterval(-26)))
