@@ -42,6 +42,11 @@ struct UsageView: View {
     /// 日历里点开的那一天。面板收起后保留，这样收起的动画里内容不会先变空白。
     @State private var selectedDay: Date?
     @State private var showingDay = false
+    /// 正在预览、准备分享的汇总。
+    @State private var sharing: UsageShareSnapshot?
+    #if DEBUG
+    @State private var debugShared = false
+    #endif
     let openSettings: () -> Void
 
     private var usesCost: Bool { model.metric == .cost }
@@ -86,9 +91,23 @@ struct UsageView: View {
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         if model.loading { ProgressView() }
+                        if model.usage != nil, !model.devices.isEmpty {
+                            Button { sharing = shareSnapshot } label: { Label("分享", systemImage: "square.and.arrow.up") }
+                        }
                         if model.devices.count > 1 { deviceMenu }
                     }
                 }
+                .sheet(item: $sharing) { UsageShareSheet(snapshot: $0) }
+                #if DEBUG
+                // 调试构建可以用启动参数 `-debugShareUsage YES` 在读到用量后直接打开分享预览，方便在模拟器里核对图片。
+                .onChange(of: model.updated) {
+                    // 只打开一次：关掉预览后不会在下一次刷新时又弹出来。
+                    if UserDefaults.standard.bool(forKey: "debugShareUsage"), !debugShared, !model.devices.isEmpty {
+                        debugShared = true
+                        sharing = shareSnapshot
+                    }
+                }
+                #endif
         }
         // 页面显示期间每分钟读取一次；切到别的页面或换了服务端时自动停止并重新开始。
         .task(id: settings.server) {
@@ -235,6 +254,80 @@ struct UsageView: View {
                 .font(.footnote).foregroundStyle(.secondary)
             Text(UsageFormat.breakdown(summary.total)).font(.caption).foregroundStyle(.tertiary)
         }.padding(.horizontal, 4)
+    }
+
+    // MARK: 分享
+
+    /// 当前时间范围、指标和设备筛选下的汇总，用来画分享图片。只取合计数字和模型名，不带设备名和项目目录名。
+    private var shareSnapshot: UsageShareSnapshot {
+        let summary = model.summary
+        let total = summary.total.total
+        let cost = spend(summary.cost, unpriced: summary.unpriced, tokens: total)
+        let machines = model.device == nil && model.devices.count > 1 ? " · \(model.devices.count) 台设备合计" : ""
+
+        // 图片上的日期与合计用的是同一段：从时间范围的第一天，到有记录的最后一天。
+        // 汇总只有起始日期这一个界限，时区比手机靠前的 Mac 已经有「明天」的用量时，它也算在合计里。
+        let first: Date
+        if let days = model.range.days {
+            first = calendar.startOfDay(for: calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today)
+        } else {
+            first = model.recordedDays?.lowerBound ?? today
+        }
+        let last = latest
+        let span = first == last ? text(first, longDay) : "\(text(first, longDay)) – \(text(last, .dateTime.month().day()))"
+
+        // 每日柱只画所选时间范围内的日子，不带出范围以外的用量；只有一天时不画。历史很长时只画最近 60 天，并在标题里写明。
+        let count = (calendar.dateComponents([.day], from: first, to: last).day ?? 0) + 1
+        let all = (0..<max(count, 1)).compactMap { calendar.date(byAdding: .day, value: $0, to: first) }
+            .map { calendar.startOfDay(for: $0) }
+        let dates = all.count > 1 ? Array(all.suffix(60)) : []
+        let daily = model.daily
+        let bars = dates.map { date -> UsageShareSnapshot.Bar in
+            let day = daily[date]
+            var parts = UsageAgent.allCases.map {
+                UsageShareSnapshot.Part(color: UsageShareCard.tint($0), value: amount(day?.agents[$0]))
+            }
+            // 这一版不认识的 agent 也计在合计里：柱子上用灰色补齐，否则柱子会比合计矮。
+            let whole = usesCost ? (day?.cost ?? 0) : Double(day?.tokens ?? 0)
+            let rest = whole - parts.reduce(0) { $0 + $1.value }
+            if rest > whole * 1e-9 { parts.append(UsageShareSnapshot.Part(color: UsageShareCard.other, value: rest)) }
+            return UsageShareSnapshot.Bar(id: date, parts: parts)
+        }
+        let peak = bars.map(\.total).max() ?? 0
+
+        let whole = usesCost ? summary.cost : Double(total)
+        func row(_ group: SyncedUsageGroup, name: String, share: Bool) -> UsageShareSnapshot.Row {
+            let money = spend(group.cost, unpriced: group.unpriced, tokens: group.counts.total)
+            let tokens = "\(UsageFormat.compact(group.counts.total)) token"
+            let part = usesCost ? group.cost : Double(group.counts.total)
+            return UsageShareSnapshot.Row(
+                id: group.id, name: name, color: group.agent.map(UsageShareCard.tint) ?? UsageShareCard.other,
+                value: usesCost ? money : tokens,
+                detail: (share ? "\(UsageFormat.percent(part, of: whole)) · " : "") + (usesCost ? tokens : "估算 \(money)"))
+        }
+        // 已知的 agent 按固定顺序在前；这一版不认识的排在后面，这样各行的占比加起来是 100%。
+        let agents = UsageAgent.allCases.compactMap { agent in
+            summary.agents.first { $0.agent == agent && $0.counts.total > 0 }.map { row($0, name: agent.displayName, share: true) }
+        } + summary.agents.filter { $0.agent == nil && $0.counts.total > 0 }.map { row($0, name: $0.name, share: true) }
+        let models = summary.models.filter { $0.counts.total > 0 }
+            .sorted { usesCost ? ($0.cost, $0.counts.total) > ($1.cost, $1.counts.total) : $0.counts.total > $1.counts.total }
+            .prefix(3).map { row($0, name: $0.name, share: false) }
+
+        return UsageShareSnapshot(
+            range: model.range.rawValue, span: span,
+            caption: usesCost ? "按 API 价估算的费用" : "Token 用量",
+            headline: usesCost ? cost : UsageFormat.compact(total),
+            secondary: (usesCost ? "\(UsageFormat.compact(total)) token" : "估算 \(cost)") + machines,
+            breakdown: breakdown(summary.total),
+            barsTitle: (usesCost ? "每日估算费用" : "每日 token") + (all.count > dates.count && !dates.isEmpty ? " · 最近 \(dates.count) 天" : ""),
+            // 与大数字用同一种写法，不另外取整。
+            barsPeak: "最高 \(usesCost ? UsageFormat.dollars(peak) : UsageFormat.compact(Int(peak)))",
+            bars: bars,
+            firstBar: dates.first.map { text($0, .dateTime.month().day()) } ?? "",
+            lastBar: dates.last.map { text($0, .dateTime.month().day()) } ?? "",
+            agents: agents, models: Array(models),
+            hasUnpriced: summary.unpriced > 0,
+            generated: text(model.updated ?? Date(), .dateTime.year().month().day().hour().minute()))
     }
 
     // MARK: 趋势图

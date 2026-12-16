@@ -39,6 +39,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: 用于连接你部署在局域网内的用量服务端。
+        # 分享用量图片时在系统分享面板里选「存储图像」需要这一项，否则应用会被系统终止。
+        NSPhotoLibraryAddUsageDescription: 用于把分享的用量图片存到相册。
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:

@@ -29,6 +29,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接你部署在局域网内的用量服务端。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于把分享的用量图片存到相册。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
