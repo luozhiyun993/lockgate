@@ -25,13 +25,26 @@ struct LockgateApp: App {
     @NSApplicationDelegateAdaptor(LockgateAppDelegate.self) private var appDelegate
     // 不用 @StateObject：App 本身不需要跟着模型刷新，否则模型每次变化都会让整个场景
     // （含主窗口的尺寸与布局）重新计算，窗口关着时也一样。需要状态的视图各自观察模型。
-    private let model = LockgateModel()
+    private let model: LockgateModel
     /// 放在应用一级：开启多设备同步后，主窗口关着时也要继续在后台上传用量。
     private let usage = TokenUsageModel()
+    /// 同样放在应用一级：主窗口关着时也按天检查更新，并在菜单栏里提示。
+    private let updates: UpdateCenter
+    private let navigation = MainNavigation()
+
+    init() {
+        let model = LockgateModel()
+        let updates = UpdateCenter()
+        updates.isProtecting = { model.state.enabled }
+        updates.record = { model.record($0) }
+        self.model = model
+        self.updates = updates
+        Task { updates.start() }
+    }
 
     var body: some Scene {
         Window("Lockgate", id: "main") {
-            LockgateView(model: model, usage: usage)
+            LockgateView(model: model, usage: usage, updates: updates, navigation: navigation)
                 .frame(minWidth: 980, minHeight: 720)
                 .modifier(MainWindowReopenHandler(delegate: appDelegate))
                 .onAppear {
@@ -40,6 +53,9 @@ struct LockgateApp: App {
         }
         .defaultSize(width: 1080, height: 800)
         .commands {
+            CommandGroup(after: .appInfo) {
+                UpdateMenuItem(center: updates, navigation: navigation)
+            }
             CommandGroup(replacing: .appTermination) {
                 Button("退出 Lockgate") { confirmQuit() }.keyboardShortcut("q")
             }
@@ -47,6 +63,7 @@ struct LockgateApp: App {
         MenuBarExtra {
             MenuContents(model: model)
             Divider()
+            UpdateMenuItem(center: updates, navigation: navigation)
             Button("退出并停止保护") { confirmQuit() }
         } label: {
             MenuBarLabel(model: model)

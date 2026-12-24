@@ -21,6 +21,12 @@ enum DockVisibility {
     }
 }
 
+/// 从菜单打开主窗口时要显示哪一页。窗口可能还没打开，所以先记下来，由主窗口取走。
+@MainActor
+final class MainNavigation: ObservableObject {
+    @Published var requested: Page?
+}
+
 @MainActor
 final class LockgateAppDelegate: NSObject, NSApplicationDelegate {
     var openMainWindow: (() -> Void)?

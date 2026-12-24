@@ -12,6 +12,16 @@
     <key>NSSystemExtensionUsageDescription</key><string>允许在代理失效时阻断受保护的 Claude 网络连接。</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+    <key>SUFeedURL</key><string>https://github.com/luozhiyun993/lockgate/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>QQUspDHrV4H14N25B0LWlXwDAvJhchzcMNC80HwMtKE=</string>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
+    <key>SURequireFeedBundleIdentifier</key><true/>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUScheduledCheckInterval</key><integer>86400</integer>
+    <key>SUAllowsAutomaticUpdates</key><false/>
+    <key>SUEnableSystemProfiling</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string></string>
 </dict></plist>

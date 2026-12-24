@@ -18,6 +18,8 @@ A native macOS desktop app that checks the proxy environment used by Claude with
 - Isolated fault simulations, an explicitly confirmed real emergency-stop test, a read-only diagnostic tool, and local event history.
 - Token usage panel: token consumption and estimated cost recorded on this Mac, broken down by agent (Claude Code / Codex), Claude Code subagent, model, project, and day.
 - Optional multi-device usage sync: several Macs upload per-day usage totals to a server you host, and the iOS app shows them together.
+- In-app updates: checks daily or on demand, then downloads, verifies the signature, installs and relaunches once you confirm.
+- Optional launch at login.
 - iOS app (`iOS/`): checks the exit IP and region for a list of domains and shows token usage from your Macs. It has no launch gate or emergency stop.
 
 The current interface is in Simplified Chinese. This English README documents the same behavior.
@@ -52,9 +54,17 @@ xattr -dr com.apple.quarantine /Applications/Lockgate.app
 
 You can also download the DMG from [Releases](https://github.com/luozhiyun993/lockgate/releases) and install it manually.
 
+### Updates
+
+Version 0.6.1 and earlier have no in-app updater and need one manual upgrade as described above. After that, check for updates from **通用 → 软件更新**, the app menu, or the menu bar icon:
+
+- Lockgate checks once a day by default; you can turn this off. A failed check is retried after about 30 minutes. A new version is only announced in the sidebar and the menu bar. Nothing is downloaded or installed on its own.
+- **更新并重启** downloads the update, verifies its signature, replaces the app and relaunches it. While protection is running, it stops after the download and waits for a second confirmation; if you do not relaunch, the update is installed after you quit Lockgate. The app returns to observation mode after relaunching, so protection has to be enabled again; any existing lockout is kept.
+- Update information and downloads come from this repository's GitHub Releases. Requests contain only the app name, version numbers and system language. Both the feed and the disk image are signed with the same private key, and nothing is installed if verification fails.
+
 ## Build and run
 
-Requires macOS 13 or later, Swift 5.9 or later, and a network tool providing a system tunnel or a static macOS HTTPS proxy. There are no third-party package dependencies. From the project root:
+Requires macOS 13 or later, Swift 5.9 or later, and a network tool providing a system tunnel or a static macOS HTTPS proxy. The only third-party dependency is [Sparkle](https://sparkle-project.org), used for updates and fetched by SwiftPM during the build. From the project root:
 
 ```sh
 bash scripts/build-app.sh
@@ -71,7 +81,9 @@ Overview also provides **Emergency-stop all Claude (一键急停全部 Claude)**
 
 Under **出口与规则**, the card **急停时一并关闭的软件** lets you add custom software (an `.app` bundle or a single executable). Automatic emergency stops, lockout enforcement and the one-click stop also terminate these apps and their helper processes. They are matched by executable path only and do not take part in the launch gate.
 
-Closing the window leaves the menu bar app running. The **在 Dock 栏显示图标** toggle at the bottom of **出口与规则** hides the Dock icon (applied immediately); the app then lives only in the menu bar, and the window is reopened from the Lockgate menu bar icon via **打开控制面板**. Quitting stops monitoring and process enforcement. Reopening returns to observation mode while retaining any existing lockout. This version does not install a system daemon or enable launch at login.
+Closing the window leaves the menu bar app running. The **在 Dock 栏显示图标** toggle on the **通用** page hides the Dock icon (applied immediately); the app then lives only in the menu bar, and the window is reopened from the Lockgate menu bar icon via **打开控制面板**. Quitting stops monitoring and process enforcement. Reopening returns to observation mode while retaining any existing lockout. This version does not install a system daemon.
+
+**通用 → 开机启动** opens Lockgate when you log in to your Mac. It is off by default and can also be managed in System Settings → General → Login Items & Extensions. The app still starts in observation mode and **does not enable protection by itself**: right after login the proxy is often not ready, and enabling protection then can count as a fault and lock immediately.
 
 ## Token usage
 
@@ -183,6 +195,20 @@ docs/                         Requirements, test procedures, verification notes
 ```
 
 The source repository excludes `.build/`, `dist/`, personal protection settings, server data, and runtime logs. Build the application locally using the commands above.
+
+## Releasing
+
+```sh
+bash scripts/package-release.sh dist/release-notes.txt
+```
+
+Raise the version and commit first. The script rebuilds from the current commit and writes the DMG, `SHA256SUMS.txt` and `appcast.xml` to `dist/`. It refuses to run with uncommitted changes, a build number that did not increase, or a version that is already published. Upload all three to the release tagged `v<version>` and mark it as the latest: the app reads `appcast.xml` from the latest release, so leaving it out breaks update checks for every user. Increase `CFBundleVersion` in `packaging/Info.plist` for every release, because the app compares that number. The release notes are plain text and appear in the app's update card.
+
+The signing key exists only in the publisher's login keychain (account `lockgate`); the matching public key is `SUPublicEDKey` in `packaging/Info.plist`. **If the private key is lost, installed versions can no longer update from within the app.** Export a copy and keep it offline:
+
+```sh
+.build/lockgate-arm64/artifacts/sparkle/Sparkle/bin/generate_keys --account lockgate -x lockgate-update.key
+```
 
 ## Data and limitations
 

@@ -47,6 +47,13 @@ app_info["LockgateTeamID"] = team
 app_info["LockgateFilterService"] = service
 (app / "Contents/Info.plist").write_bytes(plistlib.dumps(app_info))
 
+# 强化运行时只加载同一团队签名的库，因此 Sparkle 要从内到外用同一身份重签（顺序见 Sparkle 的沙盒与签名文档）。
+sparkle = app / "Contents/Frameworks/Sparkle.framework"
+for nested in ["Versions/B/XPCServices/Installer.xpc", "Versions/B/XPCServices/Downloader.xpc",
+               "Versions/B/Autoupdate", "Versions/B/Updater.app", ""]:
+    subprocess.run(["codesign", "--force", "--options", "runtime", "--timestamp", "--preserve-metadata=entitlements",
+                    "--sign", identity, str(sparkle / nested)], check=True)
+
 for kind, bundle in [("FILTER", extension), ("APP", app)]:
     identifier = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())["CFBundleIdentifier"]
     entitlements = {

@@ -3,12 +3,13 @@ import AppKit
 import UniformTypeIdentifiers
 import LockgateCore
 
-private enum Page: String, CaseIterable {
+enum Page: String, CaseIterable {
     case overview = "保护概览"
     case settings = "出口与规则"
     case tests = "保护测试"
     case usage = "Token 用量"
     case activity = "事件记录"
+    case general = "通用"
 
     var icon: String {
         switch self {
@@ -17,6 +18,7 @@ private enum Page: String, CaseIterable {
         case .tests: return "checkmark.shield"
         case .usage: return "chart.bar"
         case .activity: return "clock.arrow.circlepath"
+        case .general: return "gearshape"
         }
     }
 }
@@ -25,6 +27,9 @@ struct LockgateView: View {
     @ObservedObject var model: LockgateModel
     /// 不在这里观察：用量变化只需要刷新「Token 用量」页自己。
     let usage: TokenUsageModel
+    /// 同样不在这里观察：下载进度只需要刷新更新卡片和侧栏提示。
+    let updates: UpdateCenter
+    @ObservedObject var navigation: MainNavigation
     @State private var page: Page = .overview
     @State private var draft: LockgateSettings
     @State private var confirmEnable = false
@@ -47,9 +52,11 @@ struct LockgateView: View {
         return NSApplication.shared.applicationIconImage
     }()
 
-    init(model: LockgateModel, usage: TokenUsageModel) {
+    init(model: LockgateModel, usage: TokenUsageModel, updates: UpdateCenter, navigation: MainNavigation) {
         self.model = model
         self.usage = usage
+        self.updates = updates
+        self.navigation = navigation
         _draft = State(initialValue: model.state.settings)
     }
 
@@ -91,6 +98,7 @@ struct LockgateView: View {
                         case .tests: tests
                         case .usage: TokenUsageView(model: usage)
                         case .activity: activity
+                        case .general: general
                         }
                     }.padding(28)
                 }
@@ -104,6 +112,8 @@ struct LockgateView: View {
             }.background(Color(nsColor: .windowBackgroundColor))
         }
         .tint(accent)
+        .onAppear(perform: openRequestedPage)
+        .onChange(of: navigation.requested) { _ in openRequestedPage() }
         .alert("启用保护与自动急停？", isPresented: $confirmEnable) {
             Button("取消", role: .cancel) {}
             Button("启用保护") { model.enableProtection() }
@@ -131,6 +141,12 @@ struct LockgateView: View {
         } message: { Text(model.notice) }
     }
 
+    private func openRequestedPage() {
+        guard let requested = navigation.requested else { return }
+        page = requested
+        navigation.requested = nil
+    }
+
     private var customStopHint: String {
         let count = model.state.settings.customStopApplications.count
         return count == 0 ? "" : "，以及你添加的 \(count) 个自定义软件"
@@ -156,6 +172,7 @@ struct LockgateView: View {
         case .tests: return "先安全演练，再按需验证真实急停。"
         case .usage: return "按 agent、模型与项目查看本机记录的 token 消耗。"
         case .activity: return "查看检测变化、锁定原因与恢复操作。"
+        case .general: return "软件更新、开机启动与 Dock 图标，修改后立即生效。"
         }
     }
 
@@ -183,6 +200,7 @@ struct LockgateView: View {
                 }
             }
             Spacer()
+            UpdateBadge(center: updates) { page = .general }
             VStack(alignment: .leading, spacing: 8) {
                 Label("系统网络检测", systemImage: "network").font(.system(size: 12, weight: .medium))
                 Text("macOS · 隧道 / HTTPS 代理").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -496,10 +514,17 @@ struct LockgateView: View {
             }
             Text("保护已锁定时，保存会按新规则完整重新检查网络、出口与进程，全部通过才解除锁定，否则保持锁定并显示新的原因。启动或解锁时若无法确认出口，门禁保持关闭。")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var general: some View {
+        Group {
+            UpdateCard(center: updates, protecting: model.state.enabled)
+            LoginItemCard()
             card("Dock 图标", icon: "dock.rectangle") {
                 Toggle("在 Dock 栏显示图标", isOn: $showInDock)
                     .onChange(of: showInDock) { DockVisibility.apply($0) }
-                Text("关闭后应用只留在菜单栏：关掉主窗口后，点击菜单栏的 Lockgate 图标并选择「打开控制面板」重新显示。此项立即生效，不需要点击保存。")
+                Text("关闭后应用只留在菜单栏：关掉主窗口后，点击菜单栏的 Lockgate 图标并选择「打开控制面板」重新显示。此项立即生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
